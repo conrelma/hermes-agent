@@ -154,6 +154,12 @@ BOARD_COLUMNS: list[str] = [
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
 
+# Default cap on 'done' cards returned by GET /board. Terminal done cards
+# accumulate into the hundreds and the full list stalls mobile render (the
+# payload was ~3.3 MiB / 964 done cards before this cap). The drawer/archive
+# views can still request more via ?done_limit=0. Recent-first by completed_at.
+_DEFAULT_DONE_LIMIT = 50
+
 
 def _task_dict(
     task: kanban_db.Task,
@@ -386,6 +392,16 @@ def get_board(
     current_step_key: Optional[str] = Query(
         None, description="Restrict to tasks at this workflow step key",
     ),
+    done_limit: int = Query(
+        _DEFAULT_DONE_LIMIT,
+        description=(
+            "Max number of most-recently-completed 'done' cards to return "
+            "(by completed_at desc). Boards accumulate hundreds of terminal "
+            "done cards that stall mobile render; the default caps the initial "
+            "payload. Pass done_limit=0 (or negative) for the full unbounded "
+            "list. Other columns are never limited."
+        ),
+    ),
 ):
     """Return the full board grouped by status column.
 
@@ -406,6 +422,46 @@ def get_board(
             workflow_template_id=workflow_template_id,
             current_step_key=current_step_key,
         )
+
+        # Cap the 'done' column to the most-recently-completed N cards. Done
+        # cards are terminal and accumulate into the hundreds; rendering all of
+        # them (and shipping their previews/diagnostics) is what stalls the
+        # mobile board. We drop the excess BEFORE the per-task summary/diagnostic
+        # work below so both payload size AND server compute shrink. Metadata in
+        # the response tells the UI the column was truncated. done_limit<=0
+        # disables the cap. Non-done columns are untouched.
+        try:
+            effective_done_limit = int(done_limit)
+        except (TypeError, ValueError):
+            # Direct in-process callers see FastAPI's Query object instead of
+            # a parsed integer default; production HTTP requests still get an
+            # int from FastAPI. Keep direct probes/tests safe too.
+            effective_done_limit = _DEFAULT_DONE_LIMIT
+
+        done_total = sum(1 for t in tasks if t.status == "done")
+        done_truncated = effective_done_limit > 0 and done_total > effective_done_limit
+        if done_truncated:
+            def _completed_key(t: kanban_db.Task) -> int:
+                # completed_at/created_at are epoch ints, but tolerate legacy
+                # rows that stored them as strings so mixed types can't crash
+                # the sort (and thus the whole board load).
+                for v in (t.completed_at, t.created_at):
+                    try:
+                        if v is not None:
+                            return int(v)
+                    except (TypeError, ValueError):
+                        continue
+                return 0
+
+            done_tasks = sorted(
+                (t for t in tasks if t.status == "done"),
+                key=_completed_key,
+                reverse=True,
+            )
+            keep_done = {t.id for t in done_tasks[:effective_done_limit]}
+            tasks = [t for t in tasks if t.status != "done" or t.id in keep_done]
+        done_shown = sum(1 for t in tasks if t.status == "done")
+
         # Pre-fetch link counts per task (cheap: one query).
         link_counts: dict[str, dict[str, int]] = {}
         for row in conn.execute(
@@ -443,7 +499,12 @@ def get_board(
         # We get the full structured list per task AND a compact
         # summary for the card badge (so cards don't carry the detail
         # text; the drawer fetches that via /tasks/:id or /diagnostics).
-        diagnostics_per_task = _compute_task_diagnostics(conn, task_ids=None)
+        # Scope diagnostics to the cards we actually return (the done cap above
+        # already trimmed the task list) so we don't compute detail for dropped
+        # done cards. Same result for every rendered card as the old all-tasks call.
+        diagnostics_per_task = _compute_task_diagnostics(
+            conn, task_ids=[t.id for t in tasks]
+        )
 
         latest_event_id = conn.execute(
             "SELECT COALESCE(MAX(id), 0) AS m FROM task_events"
@@ -505,6 +566,13 @@ def get_board(
             "assignees": assignees,
             "latest_event_id": int(latest_event_id),
             "now": int(time.time()),
+            # Done-column truncation metadata so the UI can show "showing N of M"
+            # and offer to load the rest via ?done_limit=0. done_limit is the
+            # effective cap in force (0 = unbounded).
+            "done_total": done_total,
+            "done_shown": done_shown,
+            "done_truncated": done_truncated,
+            "done_limit": effective_done_limit if effective_done_limit > 0 else 0,
         }
     finally:
         conn.close()

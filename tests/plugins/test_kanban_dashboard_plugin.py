@@ -2265,3 +2265,69 @@ def test_dashboard_failed_card_highlight_class_exists():
     assert "hermes-kanban-card--failed" in js
     assert "hermes-kanban-card--failed" in css
     assert "failedIds" in js
+
+
+# ---------------------------------------------------------------------------
+# GET /board done-column limiting (perf: don't ship 900+ done cards on load)
+# ---------------------------------------------------------------------------
+
+
+def _make_done(client, title):
+    """Create a task and drive it to 'done' via the CLI code paths."""
+    r = client.post("/api/plugins/kanban/tasks", json={"title": title, "assignee": "w"})
+    tid = r.json()["task"]["id"]
+    conn = kb.connect()
+    try:
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary="s")
+    finally:
+        conn.close()
+    return tid
+
+
+def test_board_done_limit_caps_column_and_reports_metadata(client):
+    """The done column is capped to done_limit and the payload advertises it."""
+    for i in range(8):
+        _make_done(client, f"done-{i}")
+
+    data = client.get("/api/plugins/kanban/board?done_limit=3").json()
+    done = next(c for c in data["columns"] if c["name"] == "done")
+    assert len(done["tasks"]) == 3
+    assert data["done_total"] == 8
+    assert data["done_shown"] == 3
+    assert data["done_truncated"] is True
+    assert data["done_limit"] == 3
+
+    # done_limit=0 disables the cap (full backward-compatible payload).
+    full = client.get("/api/plugins/kanban/board?done_limit=0").json()
+    fdone = next(c for c in full["columns"] if c["name"] == "done")
+    assert len(fdone["tasks"]) == 8
+    assert full["done_total"] == 8
+    assert full["done_shown"] == 8
+    assert full["done_truncated"] is False
+
+    # Under the cap: nothing truncated, metadata still present.
+    small = client.get("/api/plugins/kanban/board?done_limit=50").json()
+    assert small["done_total"] == 8
+    assert small["done_truncated"] is False
+
+
+def test_board_done_limit_keeps_most_recently_completed(client):
+    """When capped, the retained done cards are the most-recent by completed_at."""
+    ids = [_make_done(client, f"d-{i}") for i in range(3)]
+    # Force a known completion order: ids[2] newest, ids[0] oldest.
+    conn = kb.connect()
+    try:
+        for offset, tid in enumerate(ids):
+            conn.execute(
+                "UPDATE tasks SET completed_at = ? WHERE id = ?", (1000 + offset, tid)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    data = client.get("/api/plugins/kanban/board?done_limit=2").json()
+    done = next(c for c in data["columns"] if c["name"] == "done")
+    kept = {t["id"] for t in done["tasks"]}
+    assert kept == {ids[1], ids[2]}  # two newest kept, oldest dropped
+    assert data["done_truncated"] is True
