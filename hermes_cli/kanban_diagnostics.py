@@ -121,6 +121,7 @@ class Diagnostic:
 # Rule helpers
 # ---------------------------------------------------------------------------
 
+
 def _task_field(task, name, default=None):
     """Read a field from a task regardless of representation.
 
@@ -191,22 +192,28 @@ def _active_hallucination_events(
         elif k == kind:
             active.append(ev)
     return active
+
+
 # Standard always-available actions. Every diagnostic can offer these as
 # fallbacks regardless of kind — they're the two baseline recovery
 # primitives the kernel supports.
 def _generic_recovery_actions(task: Any, *, running: bool) -> list[DiagnosticAction]:
     out: list[DiagnosticAction] = []
     if running:
-        out.append(DiagnosticAction(
-            kind="reclaim",
-            label="Reclaim task",
-            payload={},
-        ))
-    out.append(DiagnosticAction(
-        kind="reassign",
-        label="Reassign to different profile",
-        payload={"reclaim_first": running},
-    ))
+        out.append(
+            DiagnosticAction(
+                kind="reclaim",
+                label="Reclaim task",
+                payload={},
+            )
+        )
+    out.append(
+        DiagnosticAction(
+            kind="reassign",
+            label="Reassign to different profile",
+            payload={"reclaim_first": running},
+        )
+    )
     return out
 
 
@@ -288,11 +295,7 @@ def triage_aux_status(config: Optional[dict]) -> Optional[dict]:
     # Have we been handed any config context at all? When neither auxiliary
     # nor kanban nor model keys are present, the caller is a low-level test
     # passing {} — stay silent.
-    if (
-        not isinstance(aux, dict)
-        and not kanban_cfg
-        and "model" not in config
-    ):
+    if not isinstance(aux, dict) and not kanban_cfg and "model" not in config:
         return None
 
     decomposer_explicit = False
@@ -344,29 +347,33 @@ def _rule_hallucinated_cards(task, events, runs, now, cfg) -> list[Diagnostic]:
                 phantom_ids.append(pid)
     running = _task_field(task, "status") == "running"
     actions: list[DiagnosticAction] = []
-    actions.append(DiagnosticAction(
-        kind="comment",
-        label="Add a comment explaining what to do",
-        suggested=False,
-    ))
+    actions.append(
+        DiagnosticAction(
+            kind="comment",
+            label="Add a comment explaining what to do",
+            suggested=False,
+        )
+    )
     actions.extend(_generic_recovery_actions(task, running=running))
-    return [Diagnostic(
-        kind="hallucinated_cards",
-        severity="error",
-        title="Worker claimed cards that don't exist",
-        detail=(
-            f"The completing worker declared created_cards that either didn't "
-            f"exist or weren't created by its profile. The completion was "
-            f"blocked and the task stayed in its prior state. "
-            f"Usually means the worker hallucinated ids instead of capturing "
-            f"return values from kanban_create."
-        ),
-        actions=actions,
-        first_seen_at=first,
-        last_seen_at=last,
-        count=len(hits),
-        data={"phantom_ids": phantom_ids},
-    )]
+    return [
+        Diagnostic(
+            kind="hallucinated_cards",
+            severity="error",
+            title="Worker claimed cards that don't exist",
+            detail=(
+                f"The completing worker declared created_cards that either didn't "
+                f"exist or weren't created by its profile. The completion was "
+                f"blocked and the task stayed in its prior state. "
+                f"Usually means the worker hallucinated ids instead of capturing "
+                f"return values from kanban_create."
+            ),
+            actions=actions,
+            first_seen_at=first,
+            last_seen_at=last,
+            count=len(hits),
+            data={"phantom_ids": phantom_ids},
+        )
+    ]
 
 
 def _rule_triage_aux_unavailable(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -432,53 +439,53 @@ def _rule_triage_aux_unavailable(task, events, runs, now, cfg) -> list[Diagnosti
         DiagnosticAction(
             kind="cli_hint",
             label=f"Configure {primary_slot}",
-            payload={
-                "command": (
-                    f"hermes config set {primary_slot}.provider auto"
-                )
-            },
+            payload={"command": (f"hermes config set {primary_slot}.provider auto")},
             suggested=True,
         ),
     ]
     if not fallback_explicit and not main_visible:
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Or configure fallback {fallback_slot}",
-            payload={
-                "command": (
-                    f"hermes config set {fallback_slot}.provider auto"
-                )
-            },
-        ))
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Or configure fallback {fallback_slot}",
+                payload={
+                    "command": (f"hermes config set {fallback_slot}.provider auto")
+                },
+            )
+        )
     if not auto_decompose:
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Specify manually: hermes kanban specify {task_id}",
-            payload={"command": f"hermes kanban specify {task_id}"},
-        ))
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Specify manually: hermes kanban specify {task_id}",
+                payload={"command": f"hermes kanban specify {task_id}"},
+            )
+        )
 
-    return [Diagnostic(
-        kind="triage_aux_unavailable",
-        severity="warning",
-        title=f"Triage {primary_desc} has no usable model",
-        detail=(
-            f"This task is still in triage and no working auxiliary model is "
-            f"visible to the dispatcher. {detail_path} The default slot uses "
-            f"`provider: auto` which falls back to the main model, but no main "
-            f"model is configured either. Configure the slot directly or set a "
-            f"main model so the auto fallback can take over."
-        ),
-        actions=actions,
-        first_seen_at=now,
-        last_seen_at=now,
-        count=1,
-        data={
-            "task_id": task_id,
-            "auto_decompose": auto_decompose,
-            "primary_slot": primary_slot,
-            "main_model_visible": main_visible,
-        },
-    )]
+    return [
+        Diagnostic(
+            kind="triage_aux_unavailable",
+            severity="warning",
+            title=f"Triage {primary_desc} has no usable model",
+            detail=(
+                f"This task is still in triage and no working auxiliary model is "
+                f"visible to the dispatcher. {detail_path} The default slot uses "
+                f"`provider: auto` which falls back to the main model, but no main "
+                f"model is configured either. Configure the slot directly or set a "
+                f"main model so the auto fallback can take over."
+            ),
+            actions=actions,
+            first_seen_at=now,
+            last_seen_at=now,
+            count=1,
+            data={
+                "task_id": task_id,
+                "auto_decompose": auto_decompose,
+                "primary_slot": primary_slot,
+                "main_model_visible": main_visible,
+            },
+        )
+    ]
 
 
 def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -497,22 +504,24 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
             if pid not in phantom_refs:
                 phantom_refs.append(pid)
     running = _task_field(task, "status") == "running"
-    return [Diagnostic(
-        kind="prose_phantom_refs",
-        severity="warning",
-        title="Completion summary references unknown task ids",
-        detail=(
-            "The completion summary mentions task ids that don't resolve "
-            "in this board's database. The completion itself succeeded, "
-            "but downstream consumers parsing the summary may be pointed "
-            "at cards that never existed."
-        ),
-        actions=_generic_recovery_actions(task, running=running),
-        first_seen_at=_event_ts(hits[0]),
-        last_seen_at=_event_ts(hits[-1]),
-        count=len(hits),
-        data={"phantom_refs": phantom_refs},
-    )]
+    return [
+        Diagnostic(
+            kind="prose_phantom_refs",
+            severity="warning",
+            title="Completion summary references unknown task ids",
+            detail=(
+                "The completion summary mentions task ids that don't resolve "
+                "in this board's database. The completion itself succeeded, "
+                "but downstream consumers parsing the summary may be pointed "
+                "at cards that never existed."
+            ),
+            actions=_generic_recovery_actions(task, running=running),
+            first_seen_at=_event_ts(hits[0]),
+            last_seen_at=_event_ts(hits[-1]),
+            count=len(hits),
+            data={"phantom_refs": phantom_refs},
+        )
+    ]
 
 
 def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -531,10 +540,13 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     Accepts the legacy ``spawn_failure_threshold`` config key for
     back-compat.
     """
-    threshold = _positive_int(cfg.get(
-        "failure_threshold",
-        cfg.get("spawn_failure_threshold", 3),
-    ), 3)
+    threshold = _positive_int(
+        cfg.get(
+            "failure_threshold",
+            cfg.get("spawn_failure_threshold", 3),
+        ),
+        3,
+    )
     failure_limit = _positive_int(cfg.get("failure_limit"), threshold)
     # Read the new unified counter name, with a fallback to the legacy
     # column name so this rule keeps working against old DB rows the
@@ -567,42 +579,55 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     actions: list[DiagnosticAction] = []
     if most_recent_outcome == "spawn_failed" and assignee and assignee != "default":
         # Spawn is failing specifically — profile setup issue.
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Verify profile: hermes -p {assignee} doctor",
-            payload={"command": f"hermes -p {assignee} doctor"},
-            suggested=True,
-        ))
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Fix profile auth: hermes -p {assignee} auth",
-            payload={"command": f"hermes -p {assignee} auth"},
-        ))
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Verify profile: hermes -p {assignee} doctor",
+                payload={"command": f"hermes -p {assignee} doctor"},
+                suggested=True,
+            )
+        )
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Fix profile auth: hermes -p {assignee} auth",
+                payload={"command": f"hermes -p {assignee} auth"},
+            )
+        )
     elif most_recent_outcome in {"timed_out", "crashed"}:
         # Worker got off the ground but died. Logs are the right place
         # to diagnose; reclaim/reassign are the recovery levers.
         task_id = _task_field(task, "id")
         if task_id:
-            actions.append(DiagnosticAction(
-                kind="cli_hint",
-                label=f"Check logs: hermes kanban log {task_id}",
-                payload={"command": f"hermes kanban log {task_id}"},
-                suggested=True,
-            ))
-    actions.extend(_generic_recovery_actions(
-        task, running=_task_field(task, "status") == "running",
-    ))
+            actions.append(
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label=f"Check logs: hermes kanban log {task_id}",
+                    payload={"command": f"hermes kanban log {task_id}"},
+                    suggested=True,
+                )
+            )
+    actions.extend(
+        _generic_recovery_actions(
+            task,
+            running=_task_field(task, "status") == "running",
+        )
+    )
 
     severity = "critical" if failures >= threshold * 2 else "error"
     err_text = (last_err or "").strip() if last_err else ""
-    err_snippet = err_text[:500] + ("…" if len(err_text) > 500 else "") if err_text else ""
+    err_snippet = (
+        err_text[:500] + ("…" if len(err_text) > 500 else "") if err_text else ""
+    )
     outcome_label = {
         "spawn_failed": "spawn",
         "timed_out": "timeout",
         "crashed": "crash",
     }.get(most_recent_outcome or "", "failure")
     if err_snippet:
-        title = f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"
+        title = (
+            f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"
+        )
         detail = (
             f"This task has failed {failures} times in a row "
             f"(most recent: {outcome_label}). Full last error:\n\n"
@@ -618,23 +643,25 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
             f"(most recent: {outcome_label}) but no error text was "
             f"captured. Check the suggested command or the worker log."
         )
-    return [Diagnostic(
-        kind="repeated_failures",
-        severity=severity,
-        title=title,
-        detail=detail,
-        actions=actions,
-        first_seen_at=now,
-        last_seen_at=now,
-        count=failures,
-        data={
-            "consecutive_failures": failures,
-            "most_recent_outcome": most_recent_outcome,
-            "last_error": last_err,
-            "failure_threshold": threshold,
-            "failure_limit": failure_limit,
-        },
-    )]
+    return [
+        Diagnostic(
+            kind="repeated_failures",
+            severity=severity,
+            title=title,
+            detail=detail,
+            actions=actions,
+            first_seen_at=now,
+            last_seen_at=now,
+            count=failures,
+            data={
+                "consecutive_failures": failures,
+                "most_recent_outcome": most_recent_outcome,
+                "last_error": last_err,
+                "failure_threshold": threshold,
+                "failure_limit": failure_limit,
+            },
+        )
+    ]
 
 
 def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -650,13 +677,13 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     before the unified rule kicks in. Suppresses itself when the
     unified rule is also about to fire, to avoid double-flagging.
     """
-    failure_threshold = int(cfg.get(
-        "failure_threshold",
-        cfg.get("spawn_failure_threshold", 3),
-    ))
-    unified_counter = (
-        _task_field(task, "consecutive_failures", 0) or 0
+    failure_threshold = int(
+        cfg.get(
+            "failure_threshold",
+            cfg.get("spawn_failure_threshold", 3),
+        )
     )
+    unified_counter = _task_field(task, "consecutive_failures", 0) or 0
     # Unified rule will catch this — let it handle to avoid double fire.
     if unified_counter >= failure_threshold:
         return []
@@ -685,12 +712,14 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     task_id = _task_field(task, "id")
     actions: list[DiagnosticAction] = []
     if task_id:
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Check logs: hermes kanban log {task_id}",
-            payload={"command": f"hermes kanban log {task_id}"},
-            suggested=True,
-        ))
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Check logs: hermes kanban log {task_id}",
+                payload={"command": f"hermes kanban log {task_id}"},
+                suggested=True,
+            )
+        )
     running = _task_field(task, "status") == "running"
     actions.extend(_generic_recovery_actions(task, running=running))
     severity = "critical" if consecutive >= threshold * 2 else "error"
@@ -698,7 +727,9 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     # having to open the logs. Truncate defensively — these can be huge
     # (full tracebacks).
     err_text = (last_err or "").strip() if last_err else ""
-    err_snippet = err_text[:500] + ("…" if len(err_text) > 500 else "") if err_text else ""
+    err_snippet = (
+        err_text[:500] + ("…" if len(err_text) > 500 else "") if err_text else ""
+    )
     if err_snippet:
         title = f"Agent crashed {consecutive}x: {err_snippet.splitlines()[0][:160]}"
         detail = (
@@ -711,17 +742,19 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
             f"The last {consecutive} runs ended with outcome=crashed but "
             f"no error text was captured. Check the worker log for more."
         )
-    return [Diagnostic(
-        kind="repeated_crashes",
-        severity=severity,
-        title=title,
-        detail=detail,
-        actions=actions,
-        first_seen_at=now,
-        last_seen_at=now,
-        count=consecutive,
-        data={"consecutive_crashes": consecutive, "last_error": last_err},
-    )]
+    return [
+        Diagnostic(
+            kind="repeated_crashes",
+            severity=severity,
+            title=title,
+            detail=detail,
+            actions=actions,
+            first_seen_at=now,
+            last_seen_at=now,
+            count=consecutive,
+            data={"consecutive_crashes": consecutive, "last_error": last_err},
+        )
+    ]
 
 
 def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -747,7 +780,10 @@ def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
         return []
     # Any comment / unblock after the block breaks the "stale" signal.
     for ev in events:
-        if _event_kind(ev) in {"commented", "unblocked"} and _event_ts(ev) > last_blocked_ts:
+        if (
+            _event_kind(ev) in {"commented", "unblocked"}
+            and _event_ts(ev) > last_blocked_ts
+        ):
             return []
     actions: list[DiagnosticAction] = [
         DiagnosticAction(
@@ -756,22 +792,24 @@ def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
             suggested=True,
         ),
     ]
-    return [Diagnostic(
-        kind="stuck_in_blocked",
-        severity="warning",
-        title=f"Task has been blocked for {int(age_hours)}h",
-        detail=(
-            f"This task transitioned to blocked {int(age_hours)}h ago and "
-            f"has had no comments or unblock attempts since. Blocked tasks "
-            f"are waiting for human input — check the block reason and "
-            f"either unblock with feedback or answer with a comment."
-        ),
-        actions=actions,
-        first_seen_at=last_blocked_ts,
-        last_seen_at=last_blocked_ts,
-        count=1,
-        data={"blocked_at": last_blocked_ts, "age_hours": round(age_hours, 1)},
-    )]
+    return [
+        Diagnostic(
+            kind="stuck_in_blocked",
+            severity="warning",
+            title=f"Task has been blocked for {int(age_hours)}h",
+            detail=(
+                f"This task transitioned to blocked {int(age_hours)}h ago and "
+                f"has had no comments or unblock attempts since. Blocked tasks "
+                f"are waiting for human input — check the block reason and "
+                f"either unblock with feedback or answer with a comment."
+            ),
+            actions=actions,
+            first_seen_at=last_blocked_ts,
+            last_seen_at=last_blocked_ts,
+            count=1,
+            data={"blocked_at": last_blocked_ts, "age_hours": round(age_hours, 1)},
+        )
+    ]
 
 
 def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -823,32 +861,38 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
     task_id = _task_field(task, "id")
     actions: list[DiagnosticAction] = []
     if task_id:
-        actions.append(DiagnosticAction(
-            kind="cli_hint",
-            label=f"Check block reasons: hermes kanban events {task_id}",
-            payload={"command": f"hermes kanban events {task_id}"},
-            suggested=True,
-        ))
-    return [Diagnostic(
-        kind="block_unblock_cycling",
-        severity="warning",
-        title=f"Task block→unblock cycled {cycles}x in {int(window_seconds/3600)}h",
-        detail=(
-            f"This task has been blocked {cycles} times after being "
-            "unblocked, suggesting the unblock is not addressing the "
-            "root cause and the worker keeps hitting the same wall. "
-            "Review the block reasons in the event history; a different "
-            "intervention (reassign, change scope, archive) may be needed."
-        ),
-        actions=actions,
-        first_seen_at=int(initial_blocked_ts) if initial_blocked_ts else int(now),
-        last_seen_at=int(last_cycle_blocked_ts) if last_cycle_blocked_ts else int(now),
-        count=cycles,
-        data={
-            "cycles": cycles,
-            "window_seconds": int(window_seconds),
-        },
-    )]
+        actions.append(
+            DiagnosticAction(
+                kind="cli_hint",
+                label=f"Check block reasons: hermes kanban events {task_id}",
+                payload={"command": f"hermes kanban events {task_id}"},
+                suggested=True,
+            )
+        )
+    return [
+        Diagnostic(
+            kind="block_unblock_cycling",
+            severity="warning",
+            title=f"Task block→unblock cycled {cycles}x in {int(window_seconds / 3600)}h",
+            detail=(
+                f"This task has been blocked {cycles} times after being "
+                "unblocked, suggesting the unblock is not addressing the "
+                "root cause and the worker keeps hitting the same wall. "
+                "Review the block reasons in the event history; a different "
+                "intervention (reassign, change scope, archive) may be needed."
+            ),
+            actions=actions,
+            first_seen_at=int(initial_blocked_ts) if initial_blocked_ts else int(now),
+            last_seen_at=int(last_cycle_blocked_ts)
+            if last_cycle_blocked_ts
+            else int(now),
+            count=cycles,
+            data={
+                "cycles": cycles,
+                "window_seconds": int(window_seconds),
+            },
+        )
+    ]
 
 
 def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -878,9 +922,7 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     works for Hermes profiles, registered lanes, external workers, and
     typos uniformly. No registry to curate, no per-board allowlist.
     """
-    threshold_seconds = float(
-        cfg.get("stranded_threshold_seconds", 30 * 60)
-    )
+    threshold_seconds = float(cfg.get("stranded_threshold_seconds", 30 * 60))
     status = _task_field(task, "status")
     if status != "ready":
         return []
@@ -901,7 +943,10 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     # done auto-promotion; ``reclaimed`` covers TTL/crash recovery;
     # ``unblocked`` covers human-driven resumes.
     READY_TRANSITION_KINDS = {
-        "created", "promoted", "reclaimed", "unblocked",
+        "created",
+        "promoted",
+        "reclaimed",
+        "unblocked",
     }
     last_ready_ts = 0
     for ev in events:
@@ -950,28 +995,30 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
         ),
     ]
 
-    return [Diagnostic(
-        kind="stranded_in_ready",
-        severity=severity,
-        title=f"Ready for {age_str} with no worker",
-        detail=(
-            f"This task has been ready for {age_str} but nothing has "
-            f"claimed it. Common causes: assignee {assignee!r} is "
-            f"misspelled, the profile was deleted, or the external "
-            f"worker pool for this lane is down. Confirm the assignee "
-            f"is correct and that a worker is actually polling for it."
-        ),
-        actions=actions,
-        first_seen_at=last_ready_ts,
-        last_seen_at=last_ready_ts,
-        count=1,
-        data={
-            "ready_since": last_ready_ts,
-            "age_seconds": int(age_seconds),
-            "assignee": assignee,
-            "threshold_seconds": int(threshold_seconds),
-        },
-    )]
+    return [
+        Diagnostic(
+            kind="stranded_in_ready",
+            severity=severity,
+            title=f"Ready for {age_str} with no worker",
+            detail=(
+                f"This task has been ready for {age_str} but nothing has "
+                f"claimed it. Common causes: assignee {assignee!r} is "
+                f"misspelled, the profile was deleted, or the external "
+                f"worker pool for this lane is down. Confirm the assignee "
+                f"is correct and that a worker is actually polling for it."
+            ),
+            actions=actions,
+            first_seen_at=last_ready_ts,
+            last_seen_at=last_ready_ts,
+            count=1,
+            data={
+                "ready_since": last_ready_ts,
+                "age_seconds": int(age_seconds),
+                "assignee": assignee,
+                "threshold_seconds": int(threshold_seconds),
+            },
+        )
+    ]
 
 
 # Registry — order matters: rules higher on the list render first when
@@ -1090,8 +1137,16 @@ _TERMINAL_STATUSES = {"done", "archived"}
 # should say so, otherwise the decomposer/operator can't tell it apart from a
 # native Hermes model.
 _RUNTIME_CONTRACT_TERMS = (
-    "external", "runtime", "run-cli", "run_cli", "--agent",
-    "cli", "launch", "supervis", "tmux", "headless",
+    "external",
+    "runtime",
+    "run-cli",
+    "run_cli",
+    "--agent",
+    "cli",
+    "launch",
+    "supervis",
+    "tmux",
+    "headless",
 )
 
 # Name substrings that mark a profile as a builder/supervisor lane (#4).
@@ -1159,31 +1214,38 @@ def _rule_missing_profile_descriptions(tasks, profiles_map, config, now):
         return []
     active = _active_assignees(tasks)
     offenders = sorted(
-        a for a in active
+        a
+        for a in active
         if a != "default" and a in profiles_map and not profiles_map[a]
     )
     if not offenders:
         return []
-    return [Diagnostic(
-        kind="missing_profile_description",
-        severity="warning",
-        title=f"{len(offenders)} active profile(s) have no description",
-        detail=(
-            "These profiles are assigned to active cards but have no "
-            "description, so the kanban decomposer can only route to them by "
-            "name. Describe each so role-based routing works: "
-            + ", ".join(offenders) + "."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label=f"Describe profile: hermes -p {offenders[0]} profile describe",
-            payload={"command": f"hermes -p {offenders[0]} profile describe"},
-            suggested=True,
-        )],
-        first_seen_at=now, last_seen_at=now,
-        count=len(offenders),
-        data={"profiles": offenders},
-    )]
+    return [
+        Diagnostic(
+            kind="missing_profile_description",
+            severity="warning",
+            title=f"{len(offenders)} active profile(s) have no description",
+            detail=(
+                "These profiles are assigned to active cards but have no "
+                "description, so the kanban decomposer can only route to them by "
+                "name. Describe each so role-based routing works: "
+                + ", ".join(offenders)
+                + "."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label=f"Describe profile: hermes -p {offenders[0]} profile describe",
+                    payload={"command": f"hermes -p {offenders[0]} profile describe"},
+                    suggested=True,
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=len(offenders),
+            data={"profiles": offenders},
+        )
+    ]
 
 
 def _rule_unknown_assignees(tasks, profiles_map, config, now):
@@ -1197,35 +1259,37 @@ def _rule_unknown_assignees(tasks, profiles_map, config, now):
         return []
     known = set(profiles_map) | {"default"}
     active = _active_assignees(tasks)
-    offenders: dict[str, int] = {
-        a: n for a, n in active.items() if a not in known
-    }
+    offenders: dict[str, int] = {a: n for a, n in active.items() if a not in known}
     if not offenders:
         return []
     names = sorted(offenders)
     total = sum(offenders.values())
-    return [Diagnostic(
-        kind="unknown_assignee",
-        severity="error",
-        title=f"{total} active card(s) assigned to unknown profile(s)",
-        detail=(
-            "These assignees match no installed profile — likely a typo or a "
-            "deleted profile. Cards assigned to them will never be claimed: "
-            + ", ".join(f"{a} (x{offenders[a]})" for a in names) + ". "
-            "Check spelling or reassign."
-        ),
-        actions=[
-            DiagnosticAction(
-                kind="cli_hint",
-                label="List installed profiles: hermes profile list",
-                payload={"command": "hermes profile list"},
-                suggested=True,
+    return [
+        Diagnostic(
+            kind="unknown_assignee",
+            severity="error",
+            title=f"{total} active card(s) assigned to unknown profile(s)",
+            detail=(
+                "These assignees match no installed profile — likely a typo or a "
+                "deleted profile. Cards assigned to them will never be claimed: "
+                + ", ".join(f"{a} (x{offenders[a]})" for a in names)
+                + ". "
+                "Check spelling or reassign."
             ),
-        ],
-        first_seen_at=now, last_seen_at=now,
-        count=total,
-        data={"assignees": names},
-    )]
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="List installed profiles: hermes profile list",
+                    payload={"command": "hermes profile list"},
+                    suggested=True,
+                ),
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=total,
+            data={"assignees": names},
+        )
+    ]
 
 
 def _rule_default_assignee_is_orchestrator(tasks, profiles_map, config, now):
@@ -1250,25 +1314,33 @@ def _rule_default_assignee_is_orchestrator(tasks, profiles_map, config, now):
     if not (default_assignee == "default" or is_orchestrator):
         return []
     target = "the orchestrator profile" if is_orchestrator else "the default profile"
-    return [Diagnostic(
-        kind="default_assignee_is_orchestrator",
-        severity="warning",
-        title=f"default_assignee routes unmatched work to {target}",
-        detail=(
-            f"kanban.default_assignee is set to {default_assignee!r}, so every "
-            f"child the decomposer can't match to a specialist lands on "
-            f"{target} instead of a builder. If that's intentional, set "
-            f"kanban.default_assignee_approved: true to silence this. "
-            f"Otherwise point it at a builder profile."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label="Acknowledge: hermes config set kanban.default_assignee_approved true",
-            payload={"command": "hermes config set kanban.default_assignee_approved true"},
-        )],
-        first_seen_at=now, last_seen_at=now, count=1,
-        data={"default_assignee": default_assignee, "orchestrator": orchestrator},
-    )]
+    return [
+        Diagnostic(
+            kind="default_assignee_is_orchestrator",
+            severity="warning",
+            title=f"default_assignee routes unmatched work to {target}",
+            detail=(
+                f"kanban.default_assignee is set to {default_assignee!r}, so every "
+                f"child the decomposer can't match to a specialist lands on "
+                f"{target} instead of a builder. If that's intentional, set "
+                f"kanban.default_assignee_approved: true to silence this. "
+                f"Otherwise point it at a builder profile."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="Acknowledge: hermes config set kanban.default_assignee_approved true",
+                    payload={
+                        "command": "hermes config set kanban.default_assignee_approved true"
+                    },
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=1,
+            data={"default_assignee": default_assignee, "orchestrator": orchestrator},
+        )
+    ]
 
 
 def _rule_supervisor_missing_runtime_contract(tasks, profiles_map, config, now):
@@ -1294,27 +1366,32 @@ def _rule_supervisor_missing_runtime_contract(tasks, profiles_map, config, now):
             offenders.append(name)
     if not offenders:
         return []
-    return [Diagnostic(
-        kind="supervisor_missing_runtime_contract",
-        severity="warning",
-        title=f"{len(offenders)} supervisor profile(s) lack a runtime contract",
-        detail=(
-            "These builder/supervisor profiles are assigned active cards but "
-            "their descriptions don't say they dispatch to an external runtime "
-            "(e.g. run-cli.py --agent). Operators and the decomposer can't tell "
-            "them apart from a native model. Describe the external runtime "
-            "contract for: " + ", ".join(offenders) + "."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label=f"Describe: hermes -p {offenders[0]} profile describe",
-            payload={"command": f"hermes -p {offenders[0]} profile describe"},
-            suggested=True,
-        )],
-        first_seen_at=now, last_seen_at=now,
-        count=len(offenders),
-        data={"profiles": offenders},
-    )]
+    return [
+        Diagnostic(
+            kind="supervisor_missing_runtime_contract",
+            severity="warning",
+            title=f"{len(offenders)} supervisor profile(s) lack a runtime contract",
+            detail=(
+                "These builder/supervisor profiles are assigned active cards but "
+                "their descriptions don't say they dispatch to an external runtime "
+                "(e.g. run-cli.py --agent). Operators and the decomposer can't tell "
+                "them apart from a native model. Describe the external runtime "
+                "contract for: " + ", ".join(offenders) + "."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label=f"Describe: hermes -p {offenders[0]} profile describe",
+                    payload={"command": f"hermes -p {offenders[0]} profile describe"},
+                    suggested=True,
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=len(offenders),
+            data={"profiles": offenders},
+        )
+    ]
 
 
 def _rule_decomposer_unavailable(tasks, profiles_map, config, now):
@@ -1334,26 +1411,34 @@ def _rule_decomposer_unavailable(tasks, profiles_map, config, now):
     )
     if usable:
         return []
-    return [Diagnostic(
-        kind="decomposer_unavailable",
-        severity="warning",
-        title="Auto-decompose is on but no decomposer model is configured",
-        detail=(
-            "kanban.auto_decompose is on, so triage cards fan out via "
-            "auxiliary.kanban_decomposer, but neither that slot, "
-            "auxiliary.triage_specifier, nor a main model is configured. Triage "
-            "cards will pile up undecomposed. Configure a decomposer or a main "
-            "model."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label="Configure decomposer: hermes config set auxiliary.kanban_decomposer.provider auto",
-            payload={"command": "hermes config set auxiliary.kanban_decomposer.provider auto"},
-            suggested=True,
-        )],
-        first_seen_at=now, last_seen_at=now, count=1,
-        data={"auto_decompose": True},
-    )]
+    return [
+        Diagnostic(
+            kind="decomposer_unavailable",
+            severity="warning",
+            title="Auto-decompose is on but no decomposer model is configured",
+            detail=(
+                "kanban.auto_decompose is on, so triage cards fan out via "
+                "auxiliary.kanban_decomposer, but neither that slot, "
+                "auxiliary.triage_specifier, nor a main model is configured. Triage "
+                "cards will pile up undecomposed. Configure a decomposer or a main "
+                "model."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="Configure decomposer: hermes config set auxiliary.kanban_decomposer.provider auto",
+                    payload={
+                        "command": "hermes config set auxiliary.kanban_decomposer.provider auto"
+                    },
+                    suggested=True,
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=1,
+            data={"auto_decompose": True},
+        )
+    ]
 
 
 def _loop_guardrail_gaps(title: str, body: str, max_runtime_seconds: Any) -> list[str]:
@@ -1366,34 +1451,62 @@ def _loop_guardrail_gaps(title: str, body: str, max_runtime_seconds: Any) -> lis
     gaps: list[str] = []
     if "verifier" not in low:
         gaps.append("verifier")
-    if not any(s in low for s in (
-        "stop condition", "stop-condition", "stop_condition",
-        "run until", "until done", "acceptance criteria",
-    )):
+    if not any(
+        s in low
+        for s in (
+            "stop condition",
+            "stop-condition",
+            "stop_condition",
+            "run until",
+            "until done",
+            "acceptance criteria",
+        )
+    ):
         gaps.append("stop-condition")
     has_max_col = False
     try:
         has_max_col = int(max_runtime_seconds or 0) > 0
     except (TypeError, ValueError):
         has_max_col = False
-    if not has_max_col and not any(s in low for s in (
-        "max_runtime", "max runtime", "wall-clock", "wall clock",
-        "time cap", "runtime cap",
-    )):
+    if not has_max_col and not any(
+        s in low
+        for s in (
+            "max_runtime",
+            "max runtime",
+            "wall-clock",
+            "wall clock",
+            "time cap",
+            "runtime cap",
+        )
+    ):
         gaps.append("max-time")
     return gaps
 
 
-def _rule_loop_cards_missing_guardrails(tasks, profiles_map, config, now):
+def _rule_loop_cards_missing_guardrails(
+    tasks,
+    profiles_map,
+    config,
+    now,
+    links_by_task=None,
+):
     """#6 — loop-like cards / loop packets with no verifier, stop condition,
     or max-runtime cap. Uses the decomposer's own ``looks_like_loop`` scan so
     the diagnostic and the decomposition policy agree on what "loop-shaped"
     means. Aggregates into one board diagnostic listing the offending cards.
+
+    A loop *root* / loop-design card that has already fanned out into children
+    is suppressed: once decomposed, the loop guardrails live in the
+    loop-engineering child graph (loop-design→packet→proof→controller, forced
+    by the decomposer), not in the root card's own text — so flagging the root
+    is a false positive. ``links_by_task`` is optional; when absent (low-level
+    callers) the rule keeps its pre-suppression behavior.
     """
     try:
         from hermes_cli.kanban_decompose import looks_like_loop
     except Exception:
         return []  # decomposer unavailable — skip rather than crash.
+    links_by_task = links_by_task or {}
     offenders: list[dict] = []
     for t in tasks:
         if _task_field(t, "status") in _TERMINAL_STATUSES:
@@ -1402,41 +1515,59 @@ def _rule_loop_cards_missing_guardrails(tasks, profiles_map, config, now):
         body = _task_field(t, "body") or ""
         if not looks_like_loop(f"{title}\n{body}"):
             continue
+        tid = _task_field(t, "id")
+        # ponytail: "has any children" == already decomposed. Enough to clear
+        # the root-card false positive; tighten to require verifier/controller
+        # child kinds only if a shallow-decompose case slips through.
+        if (links_by_task.get(tid) or {}).get("children"):
+            continue
         gaps = _loop_guardrail_gaps(
-            title, body, _task_field(t, "max_runtime_seconds"),
+            title,
+            body,
+            _task_field(t, "max_runtime_seconds"),
         )
         if gaps:
-            offenders.append({"id": _task_field(t, "id"), "missing": gaps})
+            offenders.append({"id": tid, "missing": gaps})
     if not offenders:
         return []
     ids = [o["id"] for o in offenders if o["id"]]
     lines = "; ".join(
         f"{o['id']}: missing {', '.join(o['missing'])}" for o in offenders
     )
-    return [Diagnostic(
-        kind="loop_card_missing_guardrails",
-        severity="warning",
-        title=f"{len(offenders)} loop card(s) missing verifier/stop/max-time",
-        detail=(
-            "These cards read as loop-like / autonomous / recurring but don't "
-            "specify the required loop guardrails (a verifier lane, a stop "
-            "condition, and a max-runtime cap). Unbounded loops burn budget and "
-            "never terminate cleanly. Add the missing pieces: " + lines + "."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label="Re-decompose with loop guardrails: hermes kanban decompose <id>",
-            payload={"command": "hermes kanban decompose <id>"},
-            suggested=True,
-        )],
-        first_seen_at=now, last_seen_at=now,
-        count=len(offenders),
-        data={"cards": offenders, "task_ids": ids},
-    )]
+    return [
+        Diagnostic(
+            kind="loop_card_missing_guardrails",
+            severity="warning",
+            title=f"{len(offenders)} loop card(s) missing verifier/stop/max-time",
+            detail=(
+                "These cards read as loop-like / autonomous / recurring but don't "
+                "specify the required loop guardrails (a verifier lane, a stop "
+                "condition, and a max-runtime cap). Unbounded loops burn budget and "
+                "never terminate cleanly. Add the missing pieces: " + lines + "."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="Re-decompose with loop guardrails: hermes kanban decompose <id>",
+                    payload={"command": "hermes kanban decompose <id>"},
+                    suggested=True,
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=len(offenders),
+            data={"cards": offenders, "task_ids": ids},
+        )
+    ]
 
 
 def _rule_review_required_no_gate(
-    tasks, profiles_map, config, now, events_by_task, links_by_task,
+    tasks,
+    profiles_map,
+    config,
+    now,
+    events_by_task,
+    links_by_task,
 ):
     """#7 — a card blocked for review has no linked review gate card.
 
@@ -1471,26 +1602,31 @@ def _rule_review_required_no_gate(
             offenders.append(tid)
     if not offenders:
         return []
-    return [Diagnostic(
-        kind="review_required_no_gate",
-        severity="warning",
-        title=f"{len(offenders)} review-required card(s) with no linked gate",
-        detail=(
-            "These cards are blocked awaiting review but aren't linked to any "
-            "review/gate card, so the review has nowhere to land and the card "
-            "will sit blocked. Link a review gate or route it through the "
-            "review lane: " + ", ".join(offenders) + "."
-        ),
-        actions=[DiagnosticAction(
-            kind="cli_hint",
-            label="Inspect: hermes kanban events <id>",
-            payload={"command": "hermes kanban events <id>"},
-            suggested=True,
-        )],
-        first_seen_at=now, last_seen_at=now,
-        count=len(offenders),
-        data={"task_ids": offenders},
-    )]
+    return [
+        Diagnostic(
+            kind="review_required_no_gate",
+            severity="warning",
+            title=f"{len(offenders)} review-required card(s) with no linked gate",
+            detail=(
+                "These cards are blocked awaiting review but aren't linked to any "
+                "review/gate card, so the review has nowhere to land and the card "
+                "will sit blocked. Link a review gate or route it through the "
+                "review lane: " + ", ".join(offenders) + "."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="Inspect: hermes kanban events <id>",
+                    payload={"command": "hermes kanban events <id>"},
+                    suggested=True,
+                )
+            ],
+            first_seen_at=now,
+            last_seen_at=now,
+            count=len(offenders),
+            data={"task_ids": offenders},
+        )
+    ]
 
 
 # Board rules that need only (tasks, profiles_map, config, now).
@@ -1500,7 +1636,6 @@ _BOARD_RULES: list[Callable] = [
     _rule_default_assignee_is_orchestrator,
     _rule_supervisor_missing_runtime_contract,
     _rule_decomposer_unavailable,
-    _rule_loop_cards_missing_guardrails,
 ]
 
 BOARD_DIAGNOSTIC_KINDS = (
@@ -1545,10 +1680,24 @@ def compute_board_diagnostics(
             # A broken board rule must never crash the dashboard/CLI.
             continue
     try:
-        out.extend(_rule_review_required_no_gate(
-            tasks, profiles_map, config, now_ts,
-            events_by_task, links_by_task,
-        ))
+        out.extend(
+            _rule_loop_cards_missing_guardrails(
+                tasks, profiles_map, config, now_ts, links_by_task
+            )
+        )
+    except Exception:
+        pass
+    try:
+        out.extend(
+            _rule_review_required_no_gate(
+                tasks,
+                profiles_map,
+                config,
+                now_ts,
+                events_by_task,
+                links_by_task,
+            )
+        )
     except Exception:
         pass
     severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}

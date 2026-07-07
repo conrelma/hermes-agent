@@ -71,9 +71,12 @@ def test_hallucinated_cards_fires_on_blocked_event():
     task = _task(status="ready")
     events = [
         _event("created", ts=100),
-        _event("completion_blocked_hallucination", ts=200,
-               phantom_cards=["t_bad1", "t_bad2"],
-               verified_cards=["t_good1"]),
+        _event(
+            "completion_blocked_hallucination",
+            ts=200,
+            phantom_cards=["t_bad1", "t_bad2"],
+            verified_cards=["t_good1"],
+        ),
     ]
     # ``now=300`` keeps the synthetic event timestamps in scope without
     # tripping the stranded_in_ready rule (events are 100/200 epoch
@@ -107,8 +110,12 @@ def test_prose_phantom_refs_fires_after_clean_completion():
     task = _task(status="done")
     events = [
         _event("completed", ts=100, summary="referenced t_bad", result_len=0),
-        _event("suspected_hallucinated_references", ts=101,
-               phantom_refs=["t_deadbeef99"], source="completion_summary"),
+        _event(
+            "suspected_hallucinated_references",
+            ts=101,
+            phantom_refs=["t_deadbeef99"],
+            source="completion_summary",
+        ),
     ]
     diags = kd.compute_task_diagnostics(task, events, [])
     assert len(diags) == 1
@@ -121,8 +128,9 @@ def test_prose_phantom_refs_clears_on_later_clean_edit():
     task = _task(status="done")
     events = [
         _event("completed", ts=100, summary="bad"),
-        _event("suspected_hallucinated_references", ts=101,
-               phantom_refs=["t_ffff0000cc"]),
+        _event(
+            "suspected_hallucinated_references", ts=101, phantom_refs=["t_ffff0000cc"]
+        ),
         _event("edited", ts=200, fields=["result", "summary"]),
     ]
     diags = kd.compute_task_diagnostics(task, events, [])
@@ -133,8 +141,11 @@ def test_repeated_failures_fires_at_threshold_on_spawn():
     """A task with multiple spawn_failed runs gets a spawn-flavoured
     diagnostic (title mentions 'spawn', suggested action is ``doctor``).
     """
-    task = _task(status="ready", consecutive_failures=3,
-                 last_failure_error="Profile 'debugger' does not exist")
+    task = _task(
+        status="ready",
+        consecutive_failures=3,
+        last_failure_error="Profile 'debugger' does not exist",
+    )
     runs = [
         _run(outcome="spawn_failed", run_id=1),
         _run(outcome="spawn_failed", run_id=2),
@@ -154,8 +165,11 @@ def test_repeated_failures_fires_on_timeout_loop():
     """The rule surfaces for timeout loops too — that's the point of
     unifying the counter. Suggested action is 'check logs', not
     'fix profile'."""
-    task = _task(status="ready", consecutive_failures=3,
-                 last_failure_error="elapsed 600s > limit 300s")
+    task = _task(
+        status="ready",
+        consecutive_failures=3,
+        last_failure_error="elapsed 600s > limit 300s",
+    )
     runs = [
         _run(outcome="timed_out", run_id=1),
         _run(outcome="timed_out", run_id=2),
@@ -185,8 +199,11 @@ def test_repeated_failures_default_matches_dispatcher_failure_limit():
     """Default dispatcher auto-blocks at 2 failures, so diagnostics must
     also surface at 2 instead of waiting for the stale threshold of 3.
     """
-    task = _task(status="blocked", consecutive_failures=2,
-                 last_failure_error="elapsed 600s > limit 300s")
+    task = _task(
+        status="blocked",
+        consecutive_failures=2,
+        last_failure_error="elapsed 600s > limit 300s",
+    )
     runs = [_run(outcome="timed_out", run_id=1)]
     diags = kd.compute_task_diagnostics(task, [], runs)
     repeated = [d for d in diags if d.kind == "repeated_failures"]
@@ -199,18 +216,22 @@ def test_repeated_failures_default_matches_dispatcher_failure_limit():
 
 
 def test_repeated_failures_derives_threshold_from_kanban_failure_limit():
-    task = _task(status="ready", consecutive_failures=2,
-                 last_failure_error="Profile 'debugger' does not exist")
-    runs = [_run(outcome="spawn_failed", run_id=1)]
-    assert kd.compute_task_diagnostics(
-        task, [], runs, config={"failure_limit": 4}
-    ) == []
-
-    task = _task(status="blocked", consecutive_failures=4,
-                 last_failure_error="Profile 'debugger' does not exist")
-    diags = kd.compute_task_diagnostics(
-        task, [], runs, config={"failure_limit": 4}
+    task = _task(
+        status="ready",
+        consecutive_failures=2,
+        last_failure_error="Profile 'debugger' does not exist",
     )
+    runs = [_run(outcome="spawn_failed", run_id=1)]
+    assert (
+        kd.compute_task_diagnostics(task, [], runs, config={"failure_limit": 4}) == []
+    )
+
+    task = _task(
+        status="blocked",
+        consecutive_failures=4,
+        last_failure_error="Profile 'debugger' does not exist",
+    )
+    diags = kd.compute_task_diagnostics(task, [], runs, config={"failure_limit": 4})
     repeated = [d for d in diags if d.kind == "repeated_failures"]
     assert len(repeated) == 1
     assert repeated[0].data["failure_threshold"] == 4
@@ -218,8 +239,11 @@ def test_repeated_failures_derives_threshold_from_kanban_failure_limit():
 
 
 def test_repeated_failures_explicit_threshold_overrides_failure_limit():
-    task = _task(status="ready", consecutive_failures=3,
-                 last_failure_error="Profile 'debugger' does not exist")
+    task = _task(
+        status="ready",
+        consecutive_failures=3,
+        last_failure_error="Profile 'debugger' does not exist",
+    )
     runs = [_run(outcome="spawn_failed", run_id=1)]
     diags = kd.compute_task_diagnostics(
         task, [], runs, config={"failure_limit": 5, "failure_threshold": 3}
@@ -279,7 +303,10 @@ def test_stuck_in_blocked_fires_past_threshold():
         _event("blocked", ts=now - 3600 * 48, reason="needs approval"),
     ]
     diags = kd.compute_task_diagnostics(
-        task, events, [], now=now,
+        task,
+        events,
+        [],
+        now=now,
     )
     assert len(diags) == 1
     d = diags[0]
@@ -333,8 +360,10 @@ def test_repeated_crashes_no_error_fallback_title():
 
 
 def test_repeated_failures_surfaces_actual_error_in_title():
-    task = _task(consecutive_failures=5,
-                 last_failure_error="insufficient_quota: billing limit reached")
+    task = _task(
+        consecutive_failures=5,
+        last_failure_error="insufficient_quota: billing limit reached",
+    )
     diags = kd.compute_task_diagnostics(task, [], [])
     assert len(diags) == 1
     d = diags[0]
@@ -369,12 +398,12 @@ def test_repeated_crashes_truncates_huge_tracebacks():
 def test_diagnostics_sorted_critical_first():
     """A task with both a critical (many spawn failures) and a warning
     (prose phantoms) diagnostic should list the critical one first."""
-    task = _task(status="done", consecutive_failures=10,
-                 last_failure_error="nope")
+    task = _task(status="done", consecutive_failures=10, last_failure_error="nope")
     events = [
         _event("completed", ts=100, summary="referenced t_missing"),
-        _event("suspected_hallucinated_references", ts=101,
-               phantom_refs=["t_missing11"]),
+        _event(
+            "suspected_hallucinated_references", ts=101, phantom_refs=["t_missing11"]
+        ),
     ]
     diags = kd.compute_task_diagnostics(task, events, [])
     kinds = [d.kind for d in diags]
@@ -399,21 +428,28 @@ def test_engine_works_on_sqlite_row_objects(kanban_home):
         real = kb.create_task(conn, title="r", assignee="x", created_by="w")
         with pytest.raises(kb.HallucinatedCardsError):
             kb.complete_task(
-                conn, parent,
-                summary="with phantom", created_cards=[real, "t_deadbeef1"],
+                conn,
+                parent,
+                summary="with phantom",
+                created_cards=[real, "t_deadbeef1"],
             )
         # Pull Row objects the way the API helper does.
         row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ?", (parent,),
+            "SELECT * FROM tasks WHERE id = ?",
+            (parent,),
         ).fetchone()
-        events = list(conn.execute(
-            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id",
-            (parent,),
-        ).fetchall())
-        runs = list(conn.execute(
-            "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id",
-            (parent,),
-        ).fetchall())
+        events = list(
+            conn.execute(
+                "SELECT * FROM task_events WHERE task_id = ? ORDER BY id",
+                (parent,),
+            ).fetchall()
+        )
+        runs = list(
+            conn.execute(
+                "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id",
+                (parent,),
+            ).fetchall()
+        )
         diags = kd.compute_task_diagnostics(row, events, runs)
         assert len(diags) == 1
         assert diags[0].kind == "hallucinated_cards"
@@ -501,7 +537,9 @@ def test_stranded_in_ready_skips_claimed_tasks():
     second-guess: the run-level liveness signal owns that decision."""
     now = 100_000
     task = _task(
-        status="ready", assignee="demo", claim_lock="run_xyz",
+        status="ready",
+        assignee="demo",
+        claim_lock="run_xyz",
     )
     events = [_event("created", ts=now - 6 * 3600)]
     diags = kd.compute_task_diagnostics(task, events, [], now=now)
@@ -515,8 +553,8 @@ def test_stranded_in_ready_uses_latest_ready_transition():
     now = 100_000
     task = _task(status="ready", assignee="demo")
     events = [
-        _event("created", ts=now - 6 * 3600),       # 6 h ago
-        _event("reclaimed", ts=now - 20 * 60),      # 20 min ago — wins
+        _event("created", ts=now - 6 * 3600),  # 6 h ago
+        _event("reclaimed", ts=now - 20 * 60),  # 20 min ago — wins
     ]
     diags = kd.compute_task_diagnostics(task, events, [], now=now)
     assert [d for d in diags if d.kind == "stranded_in_ready"] == []
@@ -528,8 +566,8 @@ def test_stranded_in_ready_severity_escalates_with_age():
     task = _task(status="ready", assignee="demo")
     # Default threshold = 1800s.
     cases = [
-        (45 * 60, "warning"),    # 1.5x → warning
-        (90 * 60, "error"),      # 3x → error
+        (45 * 60, "warning"),  # 1.5x → warning
+        (90 * 60, "error"),  # 3x → error
         (4 * 3600, "critical"),  # 8x → critical
     ]
     for age, expected in cases:
@@ -552,7 +590,10 @@ def test_stranded_in_ready_respects_config_override():
     assert [d for d in diags if d.kind == "stranded_in_ready"] == []
     # Lower the threshold to 5 min — now it fires.
     diags = kd.compute_task_diagnostics(
-        task, events, [], now=now,
+        task,
+        events,
+        [],
+        now=now,
         config={"stranded_threshold_seconds": 5 * 60},
     )
     stranded = [d for d in diags if d.kind == "stranded_in_ready"]
@@ -565,7 +606,9 @@ def test_stranded_in_ready_falls_back_to_created_at():
     invisible just because its events got pruned."""
     now = 100_000
     task = _task(
-        status="ready", assignee="demo", created_at=now - 4 * 3600,
+        status="ready",
+        assignee="demo",
+        created_at=now - 4 * 3600,
     )
     # No qualifying events.
     events = [_event("commented", ts=now - 100)]
@@ -579,6 +622,7 @@ def test_stranded_in_ready_works_on_real_db_row(kanban_home):
     """Round-trip through real kanban_db.connect() — confirms the rule
     works on sqlite3.Row objects, not just dicts."""
     import time as _t
+
     conn = kb.connect()
     try:
         # Create a task and force its created_at into the past.
@@ -590,22 +634,25 @@ def test_stranded_in_ready_works_on_real_db_row(kanban_home):
         )
         conn.commit()
 
-        task_row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ?", (tid,)
-        ).fetchone()
-        events = list(conn.execute(
-            "SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at",
-            (tid,),
-        ).fetchall())
+        task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        events = list(
+            conn.execute(
+                "SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at",
+                (tid,),
+            ).fetchall()
+        )
         # Override created event timestamps too so age calc lines up.
         conn.execute(
             "UPDATE task_events SET created_at = ? WHERE task_id = ?",
             (old_ts, tid),
         )
         conn.commit()
-        events = list(conn.execute(
-            "SELECT * FROM task_events WHERE task_id = ?", (tid,),
-        ).fetchall())
+        events = list(
+            conn.execute(
+                "SELECT * FROM task_events WHERE task_id = ?",
+                (tid,),
+            ).fetchall()
+        )
 
         diags = kd.compute_task_diagnostics(task_row, events, [])
         stranded = [d for d in diags if d.kind == "stranded_in_ready"]
@@ -613,7 +660,6 @@ def test_stranded_in_ready_works_on_real_db_row(kanban_home):
         assert stranded[0].data["assignee"] == "ghost"
     finally:
         conn.close()
-
 
 
 # ---------------------------------------------------------------------------
@@ -849,7 +895,9 @@ def test_board_default_assignee_equals_orchestrator_fires():
 def test_board_default_assignee_quiet_when_empty_or_approved_or_specialist():
     # Shipped empty default — quiet.
     assert "default_assignee_is_orchestrator" not in _kinds(
-        kd.compute_board_diagnostics([], config=_kanban_config(default_assignee=""), now=1)
+        kd.compute_board_diagnostics(
+            [], config=_kanban_config(default_assignee=""), now=1
+        )
     )
     # Explicit opt-in — quiet.
     cfg = _kanban_config(default_assignee="default", default_assignee_approved=True)
@@ -877,10 +925,12 @@ def test_board_supervisor_missing_runtime_contract_fires():
 
 def test_board_supervisor_quiet_when_contract_documented():
     tasks = [_task(id="t_a", assignee="claudebuilder", status="running")]
-    profiles = [{
-        "name": "claudebuilder",
-        "description": "Supervisor that launches an external Claude Code runtime via run-cli.",
-    }]
+    profiles = [
+        {
+            "name": "claudebuilder",
+            "description": "Supervisor that launches an external Claude Code runtime via run-cli.",
+        }
+    ]
     diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
     assert "supervisor_missing_runtime_contract" not in _kinds(diags)
 
@@ -925,12 +975,16 @@ def test_board_decomposer_quiet_when_auto_decompose_off():
 
 
 def test_board_loop_card_missing_guardrails_fires():
-    tasks = [_task(
-        id="t_loop", status="ready", assignee="w",
-        title="Monitor the deploy queue continuously",
-        body="Keep watching and react to failures.",
-        max_runtime_seconds=None,
-    )]
+    tasks = [
+        _task(
+            id="t_loop",
+            status="ready",
+            assignee="w",
+            title="Monitor the deploy queue continuously",
+            body="Keep watching and react to failures.",
+            max_runtime_seconds=None,
+        )
+    ]
     diags = kd.compute_board_diagnostics(tasks, now=1000)
     d = [x for x in diags if x.kind == "loop_card_missing_guardrails"]
     assert len(d) == 1
@@ -941,25 +995,33 @@ def test_board_loop_card_missing_guardrails_fires():
 
 
 def test_board_loop_card_quiet_when_guardrails_present():
-    tasks = [_task(
-        id="t_loop", status="ready", assignee="w",
-        title="Monitor the deploy queue continuously",
-        body=(
-            "verifier: qa-lane checks each cycle. stop condition: queue empty "
-            "for 3 cycles. Bounded by max_runtime cap."
-        ),
-        max_runtime_seconds=900,
-    )]
+    tasks = [
+        _task(
+            id="t_loop",
+            status="ready",
+            assignee="w",
+            title="Monitor the deploy queue continuously",
+            body=(
+                "verifier: qa-lane checks each cycle. stop condition: queue empty "
+                "for 3 cycles. Bounded by max_runtime cap."
+            ),
+            max_runtime_seconds=900,
+        )
+    ]
     diags = kd.compute_board_diagnostics(tasks, now=1000)
     assert "loop_card_missing_guardrails" not in _kinds(diags)
 
 
 def test_board_loop_card_quiet_for_non_loop_card():
-    tasks = [_task(
-        id="t_plain", status="ready", assignee="w",
-        title="Fix the login button colour",
-        body="Change it to blue.",
-    )]
+    tasks = [
+        _task(
+            id="t_plain",
+            status="ready",
+            assignee="w",
+            title="Fix the login button colour",
+            body="Change it to blue.",
+        )
+    ]
     diags = kd.compute_board_diagnostics(tasks, now=1000)
     assert "loop_card_missing_guardrails" not in _kinds(diags)
 
@@ -967,14 +1029,67 @@ def test_board_loop_card_quiet_for_non_loop_card():
 def test_board_loop_card_max_time_satisfied_by_column():
     # max_runtime_seconds set on the row satisfies the max-time guardrail even
     # if the body doesn't mention it.
-    tasks = [_task(
-        id="t_loop", status="ready", assignee="w",
-        title="Autonomous watcher",
-        body="verifier lane checks. stop condition: done.",
-        max_runtime_seconds=600,
-    )]
+    tasks = [
+        _task(
+            id="t_loop",
+            status="ready",
+            assignee="w",
+            title="Autonomous watcher",
+            body="verifier lane checks. stop condition: done.",
+            max_runtime_seconds=600,
+        )
+    ]
     diags = kd.compute_board_diagnostics(tasks, now=1000)
     assert "loop_card_missing_guardrails" not in _kinds(diags)
+
+
+def test_board_loop_root_quiet_once_decomposed():
+    # Packet 9: a loop root/design card whose text is loop-shaped but lacks
+    # explicit guardrails must NOT fire once it has fanned out into children —
+    # the guardrails then live in the loop-engineering child graph.
+    tasks = [
+        _task(
+            id="t_loop_root",
+            status="scheduled",
+            assignee=None,
+            title="ROOT: run the orchestration loop until the backlog is clear",
+            body="Autonomous loop over the packet backlog.",
+            max_runtime_seconds=None,
+        )
+    ]
+    # Without links → still fires (pre-suppression behavior preserved).
+    fires = kd.compute_board_diagnostics(tasks, now=1000)
+    assert "loop_card_missing_guardrails" in _kinds(fires)
+    # With children (decomposed) → suppressed.
+    links_by_task = {"t_loop_root": {"children": ["t_design", "t_pkt"], "parents": []}}
+    quiet = kd.compute_board_diagnostics(
+        tasks,
+        now=1000,
+        links_by_task=links_by_task,
+    )
+    assert "loop_card_missing_guardrails" not in _kinds(quiet)
+
+
+def test_board_loop_leaf_still_fires_with_no_children():
+    # A loop-shaped card that has NOT been decomposed still fires even when a
+    # link map is supplied (empty children).
+    tasks = [
+        _task(
+            id="t_loop_leaf",
+            status="ready",
+            assignee="w",
+            title="Monitor the deploy queue continuously",
+            body="Keep watching and react to failures.",
+            max_runtime_seconds=None,
+        )
+    ]
+    links_by_task = {"t_loop_leaf": {"children": [], "parents": []}}
+    diags = kd.compute_board_diagnostics(
+        tasks,
+        now=1000,
+        links_by_task=links_by_task,
+    )
+    assert "loop_card_missing_guardrails" in _kinds(diags)
 
 
 # --- #7 review_required_no_gate --------------------------------------------
@@ -987,8 +1102,10 @@ def test_board_review_required_no_gate_fires():
     }
     links_by_task = {"t_rev": {"children": [], "parents": []}}
     diags = kd.compute_board_diagnostics(
-        tasks, now=1000,
-        events_by_task=events_by_task, links_by_task=links_by_task,
+        tasks,
+        now=1000,
+        events_by_task=events_by_task,
+        links_by_task=links_by_task,
     )
     d = [x for x in diags if x.kind == "review_required_no_gate"]
     assert len(d) == 1
@@ -997,13 +1114,13 @@ def test_board_review_required_no_gate_fires():
 
 def test_board_review_required_quiet_when_linked():
     tasks = [_task(id="t_rev", status="blocked", assignee="w")]
-    events_by_task = {
-        "t_rev": [_event("blocked", ts=100, reason="review-required: x")]
-    }
+    events_by_task = {"t_rev": [_event("blocked", ts=100, reason="review-required: x")]}
     links_by_task = {"t_rev": {"children": ["t_gate"], "parents": []}}
     diags = kd.compute_board_diagnostics(
-        tasks, now=1000,
-        events_by_task=events_by_task, links_by_task=links_by_task,
+        tasks,
+        now=1000,
+        events_by_task=events_by_task,
+        links_by_task=links_by_task,
     )
     assert "review_required_no_gate" not in _kinds(diags)
 
@@ -1022,8 +1139,10 @@ def test_board_review_required_quiet_for_non_review_block():
     }
     links_by_task = {"t_dep": {"children": [], "parents": []}}
     diags = kd.compute_board_diagnostics(
-        tasks, now=1000,
-        events_by_task=events_by_task, links_by_task=links_by_task,
+        tasks,
+        now=1000,
+        events_by_task=events_by_task,
+        links_by_task=links_by_task,
     )
     assert "review_required_no_gate" not in _kinds(diags)
 
@@ -1035,10 +1154,20 @@ def test_board_known_good_lab_state_is_quiet():
     """A clean single-profile lab board with a main model, no loop cards,
     and an empty default_assignee should produce ZERO board diagnostics."""
     tasks = [
-        _task(id="t_a", assignee="default", status="ready",
-              title="Write a script", body="A normal one-shot task."),
-        _task(id="t_b", assignee="worker", status="running",
-              title="Build a page", body="Static build."),
+        _task(
+            id="t_a",
+            assignee="default",
+            status="ready",
+            title="Write a script",
+            body="A normal one-shot task.",
+        ),
+        _task(
+            id="t_b",
+            assignee="worker",
+            status="running",
+            title="Build a page",
+            body="Static build.",
+        ),
     ]
     profiles = [
         {"name": "default", "description": ""},
@@ -1050,14 +1179,19 @@ def test_board_known_good_lab_state_is_quiet():
         "model": {"provider": "openrouter", "default": "qwen/qwen3"},
     }
     diags = kd.compute_board_diagnostics(
-        tasks, profiles=profiles, config=config, now=1000,
-        events_by_task={"t_a": [], "t_b": []}, links_by_task={},
+        tasks,
+        profiles=profiles,
+        config=config,
+        now=1000,
+        events_by_task={"t_a": [], "t_b": []},
+        links_by_task={},
     )
     assert diags == [], _kinds(diags)
 
 
 def test_board_broken_rule_is_isolated(monkeypatch):
     """A crashing board rule must not take down the whole compute call."""
+
     def _bad(tasks, profiles_map, config, now):
         raise RuntimeError("synthetic board rule bug")
 
