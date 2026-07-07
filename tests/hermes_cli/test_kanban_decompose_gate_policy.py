@@ -449,3 +449,210 @@ def test_example5_ambiguous_high_risk_uses_scout_verify_not_direct_build(kanban_
     st = _statuses(outcome.child_ids)
     assert [st[c] for c in outcome.child_ids[:2]] == ["ready", "ready"]
     assert [st[c] for c in outcome.child_ids[2:]] == ["todo", "todo"]
+
+
+# --------------------------------------------------------------------------- #
+# 3. Packet 6 — loop-engineering policy                                        #
+# --------------------------------------------------------------------------- #
+
+
+def test_prompt_names_the_loop_triggers():
+    """The seven required loop triggers are named so the LLM recognises them."""
+    p = decomp._SYSTEM_PROMPT.lower()
+    for trig in (
+        "recurring",
+        "watcher",
+        "autonomous",
+        "ralph-lite",
+        "keep improving",
+        "manage until done",
+        "take as many turns as needed",
+    ):
+        assert trig in p, f"loop trigger {trig!r} missing from prompt"
+
+
+def test_prompt_requires_loop_card_fields():
+    """Loop-design card must demand every Loop Card field."""
+    p = decomp._SYSTEM_PROMPT.lower()
+    for field in (
+        "purpose",
+        "trigger",
+        "cycle unit",
+        "owner",
+        "verifier",
+        "acceptance criteria",
+        "validation checks",
+        "state/evidence",
+        "guardrails",
+        "first packet",
+    ):
+        assert field in p, f"loop-card field {field!r} missing from prompt"
+
+
+def test_prompt_requires_loop_packet_bounds():
+    """Loop-packet card must demand its bounding fields incl. a stop condition."""
+    p = decomp._SYSTEM_PROMPT.lower()
+    for field in (
+        "max iterations",
+        "validation",
+        "forbidden actions",
+        "stop condition",
+        "evidence location",
+    ):
+        assert field in p, f"loop-packet field {field!r} missing from prompt"
+
+
+def test_prompt_forces_loop_hard_fields():
+    """The loop graph is made enforceable via Packet 5 hard fields."""
+    p = decomp._SYSTEM_PROMPT.lower()
+    assert "loop-packets" in p  # forced bounded-packet skill
+    assert "kanban-orchestrator" in p  # forced orchestrator skill
+    assert "moa_synthesis_required" in p  # proof/synthesis gate
+    assert "max_retries" in p and "idempotency_key" in p
+    # The bounded loop graph is spelled out end-to-end.
+    assert "loop-design" in p and "loop-packet" in p
+    assert "proof/review" in p and "controller" in p
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("make Kanban hygiene a recurring loop", True),
+        ("set up a watcher for failed jobs", True),
+        ("run this autonomously", True),
+        ("do a Ralph-lite pass on the backlog", True),
+        ("keep improving the dashboard", True),
+        ("manage until done, no hand-holding", True),
+        ("take as many turns as needed to finish", True),
+        ("monitor the queue continuously", True),
+        # Non-loop, one-shot asks must NOT trip the trigger scan.
+        ("fix the auth token off-by-one bug", False),
+        ("build a CSV export for the report", False),
+        ("diagnose why the dashboard is slow", False),
+        ("", False),
+    ],
+)
+def test_looks_like_loop(text, expected):
+    assert decomp.looks_like_loop(text) is expected
+
+
+def test_example6_recurring_loop_forces_bounded_graph_and_hard_fields(kanban_home):
+    """`make Kanban hygiene a recurring loop` -> loop-design -> first loop-packet
+    -> proof/review -> controller, with Packet 5 hard fields landing on the
+    packet and the MoA proof gate on the review card."""
+    tasks = [
+        {
+            "title": "Loop-design: design the Kanban-hygiene recurring loop",
+            "body": (
+                "Loop Card — purpose: keep the board clean; trigger: daily; "
+                "cycle unit: one board sweep; owner: claudebuilder; verifier: "
+                "codexbuilder; acceptance criteria: no stale cards; validation "
+                "checks: counts reconcile; state/evidence: board_hygiene.log; "
+                "guardrails: never delete provenance; first packet: sweep once."
+            ),
+            "assignee": "claudebuilder",
+            "parents": [],
+            "skills": ["kanban-orchestrator"],
+        },
+        {
+            "title": "Loop-packet: run the first bounded hygiene sweep",
+            "body": (
+                "max iterations/time: 1 sweep / 900s; validation: counts "
+                "reconcile; forbidden actions: no deletes; stop condition: "
+                "zero stale cards or cap hit; evidence location: "
+                "board_hygiene.log"
+            ),
+            "assignee": "claudebuilder",
+            "parents": [0],
+            "skills": ["loop-packets"],
+            "max_runtime_seconds": 900,
+            "max_retries": 1,
+            "goal_mode": True,
+            "goal_max_turns": 3,
+            "idempotency_key": "kanban-hygiene-packet-1",
+        },
+        {
+            "title": "Proof/review: prove the first hygiene packet worked",
+            "body": "verify the sweep against the evidence log",
+            "assignee": "codexbuilder",
+            "parents": [1],
+            "moa_synthesis_required": True,
+        },
+        {
+            "title": "Controller: decide whether to run the next packet",
+            "body": "decide continue / stop / hand back",
+            "assignee": "default",
+            "parents": [2],
+        },
+    ]
+    _assert_gate_policy(tasks)
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="make Kanban hygiene a recurring loop", triage=True
+        )
+
+    outcome = _run_decompose(tid, tasks)
+    assert outcome.ok, outcome.reason
+    assert len(outcome.child_ids) == 4
+
+    # The bounded loop graph shape.
+    gates = [decomp.infer_gate(t["title"]) for t in tasks]
+    assert gates == ["loop-design", "loop-packet", "proof", "controller"]
+
+    # Only the design card runs now; every later gate waits its parent.
+    st = _statuses(outcome.child_ids)
+    assert st[outcome.child_ids[0]] == "ready"
+    assert [st[c] for c in outcome.child_ids[1:]] == ["todo", "todo", "todo"]
+
+    # Controller (final acceptance) is the only card on the default lane.
+    assert _assignees(outcome.child_ids)[-1] == "default"
+    assert "default" not in _assignees(outcome.child_ids)[:-1]
+
+    with kb.connect() as conn:
+        design = kb.get_task(conn, outcome.child_ids[0])
+        packet = kb.get_task(conn, outcome.child_ids[1])
+        proof = kb.get_task(conn, outcome.child_ids[2])
+
+    # Loop-design body carries the verifier + first-packet Loop Card fields.
+    assert "verifier" in design.body.lower()
+    assert "first packet" in design.body.lower()
+    assert design.skills == ["kanban-orchestrator"]
+
+    # Packet 5 hard fields survived onto the bounded loop-packet.
+    assert packet.skills == ["loop-packets"]
+    assert packet.max_runtime_seconds == 900
+    assert packet.max_retries == 1
+    assert packet.goal_mode is True
+    assert packet.goal_max_turns == 3
+    assert packet.idempotency_key == "kanban-hygiene-packet-1"
+    assert "stop condition" in packet.body.lower()
+
+    # Proof/review card carries the MoA synthesis proof gate.
+    assert kb.task_requires_moa_synthesis(proof)
+
+
+def test_non_loop_examples_are_not_loop_shaped(kanban_home):
+    """Normal code/data/UI roots don't read as loops and keep their graphs."""
+    # These canonical roots must not trip the loop trigger scan.
+    assert not decomp.looks_like_loop("fix auth token expiry off-by-one")
+    assert not decomp.looks_like_loop("dashboard is slow and incorrect")
+    assert not decomp.looks_like_loop("export the monthly report as CSV")
+
+    # And a normal build->review graph is still policy-clean (no loop gate).
+    tasks = [
+        {
+            "title": "Build: fix the off-by-one",
+            "body": "b",
+            "assignee": "claudebuilder",
+            "parents": [],
+        },
+        {
+            "title": "Review/land: review and merge",
+            "body": "r",
+            "assignee": "codexbuilder",
+            "parents": [0],
+        },
+    ]
+    _assert_gate_policy(tasks)
+    gates = [decomp.infer_gate(t["title"]) for t in tasks]
+    assert "loop-design" not in gates and "loop-packet" not in gates

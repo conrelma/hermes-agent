@@ -144,6 +144,47 @@ Rules:
     - "idempotency_key": "<str>"      dedupe key for the created card
   Any other field is ignored. Do NOT invent fields not listed here.
 
+  LOOP-ENGINEERING RULES (autonomous / recurring / never-ending work):
+  Some asks are loops, not one-shot deliverables. Treat the task as loop-like
+  when the title or body implies repeated or open-ended execution. Triggers
+  (case-insensitive) include at least: "recurring", "watcher", "autonomous",
+  "Ralph-lite", "keep improving", "manage until done",
+  "take as many turns as needed" (also: "watch for", "monitor", "on a
+  schedule", "every day/hour/week", "keep going until", "continuously").
+
+  NEVER route loop-like work as a bare build card or as one open-ended "loop"
+  card. It MUST fan out to exactly this bounded graph, in order (each stage a
+  separate card, later stages depending on earlier via "parents"):
+
+      Loop-design  ->  first Loop-packet (bounded)  ->  Proof/review  ->  Controller decision
+
+  - Loop-design (gate 0, no parents): design the loop BEFORE any of it runs.
+    Its body MUST specify a Loop Card containing ALL of these fields, each
+    named explicitly: purpose, trigger, cycle unit, owner, verifier,
+    acceptance criteria, validation checks, state/evidence, guardrails, and
+    first packet. Route to a coding-builder lane (NOT the controller). Consider
+    "skills": ["kanban-orchestrator"] when the loop orchestrates other cards.
+  - Loop-packet (gate 1, parent = loop-design): build ONE bounded iteration —
+    never an unbounded loop. Its body MUST specify: max iterations/time,
+    validation, forbidden actions, stop condition, evidence location. Make the
+    bound enforceable with HARD FIELDS, not just prose:
+        "skills": ["loop-packets"]            force the bounded-packet discipline
+        "max_runtime_seconds": <cap>          a real wall-clock cap
+        "max_retries": 1                      low — a failing packet must stop, not thrash
+        "goal_mode": true, "goal_max_turns": <small int>   bound the iteration count
+        "idempotency_key": "<stable-key>"     so a re-run does not duplicate the packet
+  - Proof/review (gate 2, parent = loop-packet): prove the first packet
+    actually worked before any further iteration. Set
+    "moa_synthesis_required": true to force a real proof/synthesis gate, and
+    name a builder lane as verifier (NOT the controller).
+  - Controller decision (gate 3, parent = proof/review): the ONLY card on the
+    default / controller lane. It decides whether to spawn the next packet,
+    stop, or hand back. A loop must never self-perpetuate without this
+    decision.
+
+  A loop graph missing the loop-design gate, a stop condition, or the
+  controller decision is malformed — expand it, never collapse it.
+
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
 
@@ -232,6 +273,49 @@ def infer_gate(title: str) -> Optional[str]:
         if needle in low:
             return label
     return None
+
+
+# Loop-engineering triggers (Packet 6): phrases in a root task's title/body
+# that mark the work as loop-like / autonomous / recurring and therefore
+# require the loop-design -> loop-packet -> proof/review -> controller graph.
+# The named seven are the required set; the rest are natural aliases.
+_LOOP_TRIGGERS: tuple[str, ...] = (
+    "recurring",
+    "watcher",
+    "watch for",
+    "autonomous",
+    "ralph-lite",
+    "ralph lite",
+    "keep improving",
+    "manage until done",
+    "take as many turns as needed",
+    "as many turns as needed",
+    "keep going until",
+    "run until",
+    "on a schedule",
+    "every day",
+    "every hour",
+    "every week",
+    "continuously",
+    "monitor",
+)
+
+
+def looks_like_loop(text: str) -> bool:
+    """True when the text reads as loop-like / autonomous / recurring work.
+
+    Deterministic substring scan mirroring ``infer_gate``. Used only for
+    observability — warn when a loop-shaped root did NOT fan out to a
+    loop-design gate — and to give the loop-engineering policy a runnable,
+    prompt-independent check. It never overrides the LLM's decomposition.
+
+    ponytail: naive substring heuristic (e.g. "monitor" matches broadly). If
+    false positives ever matter, gate on word boundaries / the root title only.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False
+    low = text.lower()
+    return any(trig in low for trig in _LOOP_TRIGGERS)
 
 
 @dataclass
@@ -593,6 +677,20 @@ def decompose_task(
             for i, c in enumerate(children)
         ),
     )
+
+    # Loop-engineering guardrail (Packet 6, observability only): if the root
+    # reads as loop-like but the emitted graph has no loop-design/loop-packet
+    # gate, the decomposer ignored the loop policy. Warn — never block/rewrite,
+    # so we stay a policy layer, not a second decomposer.
+    if looks_like_loop(f"{task.title or ''}\n{task.body or ''}") and not any(
+        (infer_gate(c["title"]) or "").startswith("loop") for c in children
+    ):
+        logger.warning(
+            "decompose: task %s reads as loop-like but its graph has no loop "
+            "gate — loop-engineering policy wants loop-design -> loop-packet -> "
+            "proof/review -> controller",
+            task_id,
+        )
 
     try:
         with kb.connect_closing() as conn:
