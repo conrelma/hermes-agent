@@ -1062,6 +1062,500 @@ def config_from_runtime_config(raw_config: Optional[dict]) -> dict:
     return cfg
 
 
+# ---------------------------------------------------------------------------
+# Board-level guardrails (Packet 7)
+#
+# The per-task rules above answer "what's wrong with THIS card". The rules
+# below answer "what's wrong with the ORCHESTRATION CONFIG itself" — profile
+# roster drift, a fanout-to-nowhere default assignee, a supervisor profile
+# whose description doesn't say it's an external runtime, an auto-decomposer
+# with no model, loop cards with no stop condition, review-required cards with
+# no gate. These are fleet-scoped: they inspect the config + the set of active
+# assignees, not one task in isolation, so they emit ONCE for the board rather
+# than firing per-card (which would be noise). They stay silent in a known-good
+# lab state (single ``default`` profile, empty ``default_assignee``, a main
+# model configured, no loop-shaped cards).
+#
+# All board rules are read-only and defensive: any missing context (no profile
+# list, no config) suppresses the dependent rule rather than guessing.
+# ---------------------------------------------------------------------------
+
+# Statuses a card is "done with" — board rules skip these so historical cards
+# don't get re-flagged forever.
+_TERMINAL_STATUSES = {"done", "archived"}
+
+# Description substrings that satisfy the "external runtime contract" for a
+# supervisor/builder profile (#4). A supervisor profile dispatches work to an
+# external CLI runtime (e.g. ``run-cli.py --agent claude``); its description
+# should say so, otherwise the decomposer/operator can't tell it apart from a
+# native Hermes model.
+_RUNTIME_CONTRACT_TERMS = (
+    "external", "runtime", "run-cli", "run_cli", "--agent",
+    "cli", "launch", "supervis", "tmux", "headless",
+)
+
+# Name substrings that mark a profile as a builder/supervisor lane (#4).
+# ponytail: name heuristic, not a config field — the repo has no first-class
+# "is_supervisor" flag. Add a ``kanban.supervisor_profiles`` list if the
+# convention ever stops holding.
+_SUPERVISOR_NAME_HINTS = ("builder", "supervisor", "orchestrator")
+
+
+def _profile_map(profiles: Optional[Iterable[Any]]) -> Optional[dict[str, str]]:
+    """Normalise a profile roster to ``{name: description}``.
+
+    Accepts a list of dicts (``{"name", "description"}``) or objects with
+    ``.name`` / ``.description`` (e.g. ``profiles.ProfileInfo``). Returns
+    ``None`` when no roster is supplied so profile-dependent rules stay
+    silent instead of guessing every assignee is dead.
+    """
+    if profiles is None:
+        return None
+    out: dict[str, str] = {}
+    for p in profiles:
+        if isinstance(p, dict):
+            name = str(p.get("name") or "").strip()
+            desc = str(p.get("description") or "").strip()
+        else:
+            name = str(getattr(p, "name", "") or "").strip()
+            desc = str(getattr(p, "description", "") or "").strip()
+        if name:
+            out[name] = desc
+    return out
+
+
+def _active_assignees(tasks: Iterable[Any]) -> dict[str, int]:
+    """Map assignee -> count of active (non-terminal) cards using it."""
+    counts: dict[str, int] = {}
+    for t in tasks:
+        if _task_field(t, "status") in _TERMINAL_STATUSES:
+            continue
+        a = (_task_field(t, "assignee") or "").strip()
+        if a:
+            counts[a] = counts.get(a, 0) + 1
+    return counts
+
+
+def _looks_like_supervisor(name: str) -> bool:
+    low = name.lower()
+    return any(hint in low for hint in _SUPERVISOR_NAME_HINTS)
+
+
+def _board_kanban_cfg(config: Optional[dict]) -> Optional[dict]:
+    if not isinstance(config, dict):
+        return None
+    kb_cfg = config.get("kanban")
+    return kb_cfg if isinstance(kb_cfg, dict) else None
+
+
+def _rule_missing_profile_descriptions(tasks, profiles_map, config, now):
+    """#1 — active assignees whose profile has no description.
+
+    An undescribed profile forces the decomposer to route on name alone.
+    Only fires for assignees actually in use on the board and skips the
+    base ``default`` profile (legitimately description-free).
+    """
+    if profiles_map is None:
+        return []
+    active = _active_assignees(tasks)
+    offenders = sorted(
+        a for a in active
+        if a != "default" and a in profiles_map and not profiles_map[a]
+    )
+    if not offenders:
+        return []
+    return [Diagnostic(
+        kind="missing_profile_description",
+        severity="warning",
+        title=f"{len(offenders)} active profile(s) have no description",
+        detail=(
+            "These profiles are assigned to active cards but have no "
+            "description, so the kanban decomposer can only route to them by "
+            "name. Describe each so role-based routing works: "
+            + ", ".join(offenders) + "."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label=f"Describe profile: hermes -p {offenders[0]} profile describe",
+            payload={"command": f"hermes -p {offenders[0]} profile describe"},
+            suggested=True,
+        )],
+        first_seen_at=now, last_seen_at=now,
+        count=len(offenders),
+        data={"profiles": offenders},
+    )]
+
+
+def _rule_unknown_assignees(tasks, profiles_map, config, now):
+    """#2 — active cards assigned to a profile that doesn't exist.
+
+    Identity-based (fires immediately), complementing ``stranded_in_ready``
+    (age-based). A dead assignee = typo or deleted profile; the card will
+    never be claimed.
+    """
+    if profiles_map is None:
+        return []
+    known = set(profiles_map) | {"default"}
+    active = _active_assignees(tasks)
+    offenders: dict[str, int] = {
+        a: n for a, n in active.items() if a not in known
+    }
+    if not offenders:
+        return []
+    names = sorted(offenders)
+    total = sum(offenders.values())
+    return [Diagnostic(
+        kind="unknown_assignee",
+        severity="error",
+        title=f"{total} active card(s) assigned to unknown profile(s)",
+        detail=(
+            "These assignees match no installed profile — likely a typo or a "
+            "deleted profile. Cards assigned to them will never be claimed: "
+            + ", ".join(f"{a} (x{offenders[a]})" for a in names) + ". "
+            "Check spelling or reassign."
+        ),
+        actions=[
+            DiagnosticAction(
+                kind="cli_hint",
+                label="List installed profiles: hermes profile list",
+                payload={"command": "hermes profile list"},
+                suggested=True,
+            ),
+        ],
+        first_seen_at=now, last_seen_at=now,
+        count=total,
+        data={"assignees": names},
+    )]
+
+
+def _rule_default_assignee_is_orchestrator(tasks, profiles_map, config, now):
+    """#3 — ``kanban.default_assignee`` dumps unmatched children on the
+    orchestrator / default profile without explicit opt-in.
+
+    Only fires when the value is *explicitly set* (non-empty) to the
+    orchestrator profile or the literal ``default`` — the shipped empty
+    default stays quiet. Suppressed by ``kanban.default_assignee_approved:
+    true`` (read-only opt-in acknowledging the routing).
+    """
+    kb_cfg = _board_kanban_cfg(config)
+    if kb_cfg is None:
+        return []
+    default_assignee = str(kb_cfg.get("default_assignee") or "").strip()
+    if not default_assignee:
+        return []
+    if kb_cfg.get("default_assignee_approved"):
+        return []
+    orchestrator = str(kb_cfg.get("orchestrator_profile") or "").strip()
+    is_orchestrator = bool(orchestrator) and default_assignee == orchestrator
+    if not (default_assignee == "default" or is_orchestrator):
+        return []
+    target = "the orchestrator profile" if is_orchestrator else "the default profile"
+    return [Diagnostic(
+        kind="default_assignee_is_orchestrator",
+        severity="warning",
+        title=f"default_assignee routes unmatched work to {target}",
+        detail=(
+            f"kanban.default_assignee is set to {default_assignee!r}, so every "
+            f"child the decomposer can't match to a specialist lands on "
+            f"{target} instead of a builder. If that's intentional, set "
+            f"kanban.default_assignee_approved: true to silence this. "
+            f"Otherwise point it at a builder profile."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label="Acknowledge: hermes config set kanban.default_assignee_approved true",
+            payload={"command": "hermes config set kanban.default_assignee_approved true"},
+        )],
+        first_seen_at=now, last_seen_at=now, count=1,
+        data={"default_assignee": default_assignee, "orchestrator": orchestrator},
+    )]
+
+
+def _rule_supervisor_missing_runtime_contract(tasks, profiles_map, config, now):
+    """#4 — a builder/supervisor profile in active use whose description
+    doesn't document its external-runtime contract.
+
+    Gated on active use so it never fires for an idle/unused profile in a
+    lab roster. An empty description or one with none of the contract terms
+    (external/runtime/run-cli/cli/launch/...) fires.
+    """
+    if profiles_map is None:
+        return []
+    active = _active_assignees(tasks)
+    offenders = []
+    for name in sorted(active):
+        if not _looks_like_supervisor(name):
+            continue
+        desc = profiles_map.get(name)
+        if desc is None:
+            continue  # unknown profile — that's #2's job, not this one.
+        low = desc.lower()
+        if not any(term in low for term in _RUNTIME_CONTRACT_TERMS):
+            offenders.append(name)
+    if not offenders:
+        return []
+    return [Diagnostic(
+        kind="supervisor_missing_runtime_contract",
+        severity="warning",
+        title=f"{len(offenders)} supervisor profile(s) lack a runtime contract",
+        detail=(
+            "These builder/supervisor profiles are assigned active cards but "
+            "their descriptions don't say they dispatch to an external runtime "
+            "(e.g. run-cli.py --agent). Operators and the decomposer can't tell "
+            "them apart from a native model. Describe the external runtime "
+            "contract for: " + ", ".join(offenders) + "."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label=f"Describe: hermes -p {offenders[0]} profile describe",
+            payload={"command": f"hermes -p {offenders[0]} profile describe"},
+            suggested=True,
+        )],
+        first_seen_at=now, last_seen_at=now,
+        count=len(offenders),
+        data={"profiles": offenders},
+    )]
+
+
+def _rule_decomposer_unavailable(tasks, profiles_map, config, now):
+    """#5 — auto-decompose is on but no decomposer/specifier model is
+    reachable. Board-level, proactive: fires without needing a triage task
+    to already be stuck (that's the per-task ``triage_aux_unavailable``).
+    """
+    status = triage_aux_status(config)
+    if status is None:
+        return []
+    if not status.get("auto_decompose"):
+        return []
+    usable = (
+        status.get("decomposer_explicit")
+        or status.get("specifier_explicit")
+        or status.get("main_model_visible")
+    )
+    if usable:
+        return []
+    return [Diagnostic(
+        kind="decomposer_unavailable",
+        severity="warning",
+        title="Auto-decompose is on but no decomposer model is configured",
+        detail=(
+            "kanban.auto_decompose is on, so triage cards fan out via "
+            "auxiliary.kanban_decomposer, but neither that slot, "
+            "auxiliary.triage_specifier, nor a main model is configured. Triage "
+            "cards will pile up undecomposed. Configure a decomposer or a main "
+            "model."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label="Configure decomposer: hermes config set auxiliary.kanban_decomposer.provider auto",
+            payload={"command": "hermes config set auxiliary.kanban_decomposer.provider auto"},
+            suggested=True,
+        )],
+        first_seen_at=now, last_seen_at=now, count=1,
+        data={"auto_decompose": True},
+    )]
+
+
+def _loop_guardrail_gaps(title: str, body: str, max_runtime_seconds: Any) -> list[str]:
+    """Return which loop guardrails a loop-shaped card is missing.
+
+    Checks the card text (title+body) for verifier / stop-condition / max-time
+    evidence. ``max_runtime_seconds`` set on the row also satisfies max-time.
+    """
+    low = f"{title or ''}\n{body or ''}".lower()
+    gaps: list[str] = []
+    if "verifier" not in low:
+        gaps.append("verifier")
+    if not any(s in low for s in (
+        "stop condition", "stop-condition", "stop_condition",
+        "run until", "until done", "acceptance criteria",
+    )):
+        gaps.append("stop-condition")
+    has_max_col = False
+    try:
+        has_max_col = int(max_runtime_seconds or 0) > 0
+    except (TypeError, ValueError):
+        has_max_col = False
+    if not has_max_col and not any(s in low for s in (
+        "max_runtime", "max runtime", "wall-clock", "wall clock",
+        "time cap", "runtime cap",
+    )):
+        gaps.append("max-time")
+    return gaps
+
+
+def _rule_loop_cards_missing_guardrails(tasks, profiles_map, config, now):
+    """#6 — loop-like cards / loop packets with no verifier, stop condition,
+    or max-runtime cap. Uses the decomposer's own ``looks_like_loop`` scan so
+    the diagnostic and the decomposition policy agree on what "loop-shaped"
+    means. Aggregates into one board diagnostic listing the offending cards.
+    """
+    try:
+        from hermes_cli.kanban_decompose import looks_like_loop
+    except Exception:
+        return []  # decomposer unavailable — skip rather than crash.
+    offenders: list[dict] = []
+    for t in tasks:
+        if _task_field(t, "status") in _TERMINAL_STATUSES:
+            continue
+        title = _task_field(t, "title") or ""
+        body = _task_field(t, "body") or ""
+        if not looks_like_loop(f"{title}\n{body}"):
+            continue
+        gaps = _loop_guardrail_gaps(
+            title, body, _task_field(t, "max_runtime_seconds"),
+        )
+        if gaps:
+            offenders.append({"id": _task_field(t, "id"), "missing": gaps})
+    if not offenders:
+        return []
+    ids = [o["id"] for o in offenders if o["id"]]
+    lines = "; ".join(
+        f"{o['id']}: missing {', '.join(o['missing'])}" for o in offenders
+    )
+    return [Diagnostic(
+        kind="loop_card_missing_guardrails",
+        severity="warning",
+        title=f"{len(offenders)} loop card(s) missing verifier/stop/max-time",
+        detail=(
+            "These cards read as loop-like / autonomous / recurring but don't "
+            "specify the required loop guardrails (a verifier lane, a stop "
+            "condition, and a max-runtime cap). Unbounded loops burn budget and "
+            "never terminate cleanly. Add the missing pieces: " + lines + "."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label="Re-decompose with loop guardrails: hermes kanban decompose <id>",
+            payload={"command": "hermes kanban decompose <id>"},
+            suggested=True,
+        )],
+        first_seen_at=now, last_seen_at=now,
+        count=len(offenders),
+        data={"cards": offenders, "task_ids": ids},
+    )]
+
+
+def _rule_review_required_no_gate(
+    tasks, profiles_map, config, now, events_by_task, links_by_task,
+):
+    """#7 — a card blocked for review has no linked review gate card.
+
+    Needs event + link context (supplied by the CLI); stays silent without
+    it. Detects the review-required handoff from the latest ``blocked`` event
+    reason and flags it when the card has no linked parent/child gate. Packet
+    4B's watchdog may already route these; this is the passive diagnostic
+    mirror for boards where the watchdog isn't running.
+    """
+    if events_by_task is None or links_by_task is None:
+        return []
+    offenders: list[str] = []
+    for t in tasks:
+        if _task_field(t, "status") != "blocked":
+            continue
+        tid = _task_field(t, "id")
+        if not tid:
+            continue
+        evs = events_by_task.get(tid) or []
+        # Latest blocked event's reason.
+        reason = ""
+        for ev in evs:
+            if _event_kind(ev) == "blocked":
+                p = _parse_payload(ev)
+                reason = str(p.get("reason") or "")
+        if "review" not in reason.lower():
+            continue
+        links = links_by_task.get(tid) or {}
+        children = links.get("children") or []
+        parents = links.get("parents") or []
+        if not children and not parents:
+            offenders.append(tid)
+    if not offenders:
+        return []
+    return [Diagnostic(
+        kind="review_required_no_gate",
+        severity="warning",
+        title=f"{len(offenders)} review-required card(s) with no linked gate",
+        detail=(
+            "These cards are blocked awaiting review but aren't linked to any "
+            "review/gate card, so the review has nowhere to land and the card "
+            "will sit blocked. Link a review gate or route it through the "
+            "review lane: " + ", ".join(offenders) + "."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label="Inspect: hermes kanban events <id>",
+            payload={"command": "hermes kanban events <id>"},
+            suggested=True,
+        )],
+        first_seen_at=now, last_seen_at=now,
+        count=len(offenders),
+        data={"task_ids": offenders},
+    )]
+
+
+# Board rules that need only (tasks, profiles_map, config, now).
+_BOARD_RULES: list[Callable] = [
+    _rule_missing_profile_descriptions,
+    _rule_unknown_assignees,
+    _rule_default_assignee_is_orchestrator,
+    _rule_supervisor_missing_runtime_contract,
+    _rule_decomposer_unavailable,
+    _rule_loop_cards_missing_guardrails,
+]
+
+BOARD_DIAGNOSTIC_KINDS = (
+    "missing_profile_description",
+    "unknown_assignee",
+    "default_assignee_is_orchestrator",
+    "supervisor_missing_runtime_contract",
+    "decomposer_unavailable",
+    "loop_card_missing_guardrails",
+    "review_required_no_gate",
+)
+
+
+def compute_board_diagnostics(
+    tasks: Iterable[Any],
+    *,
+    profiles: Optional[Iterable[Any]] = None,
+    config: Optional[dict] = None,
+    now: Optional[int] = None,
+    events_by_task: Optional[dict] = None,
+    links_by_task: Optional[dict] = None,
+) -> list[Diagnostic]:
+    """Run board-level orchestration guardrails and return active diagnostics.
+
+    Fleet-scoped: inspects the config + the roster of active assignees, not a
+    single card. Read-only. Missing context (no ``profiles`` / no ``config`` /
+    no event+link maps) suppresses the dependent rules instead of guessing, so
+    low-level callers and a clean lab state stay quiet.
+
+    ``profiles`` is a roster of ``{name, description}`` dicts or ProfileInfo-like
+    objects; ``events_by_task`` / ``links_by_task`` are only needed for the
+    review-gate rule (#7).
+    """
+    now_ts = int(now if now is not None else time.time())
+    tasks = list(tasks)
+    profiles_map = _profile_map(profiles)
+    out: list[Diagnostic] = []
+    for rule in _BOARD_RULES:
+        try:
+            out.extend(rule(tasks, profiles_map, config, now_ts))
+        except Exception:
+            # A broken board rule must never crash the dashboard/CLI.
+            continue
+    try:
+        out.extend(_rule_review_required_no_gate(
+            tasks, profiles_map, config, now_ts,
+            events_by_task, links_by_task,
+        ))
+    except Exception:
+        pass
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    out.sort(key=lambda d: -severity_idx.get(d.severity, -1))
+    return out
+
+
 def compute_task_diagnostics(
     task,
     events: list,

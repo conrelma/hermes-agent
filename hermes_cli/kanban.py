@@ -1674,6 +1674,9 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
     diag_config = kd.config_from_runtime_config(load_config())
 
+    # Board-level (fleet) diagnostics accumulate here; empty in one-task mode.
+    board_diags: list = []
+
     with kb.connect_closing() as conn:
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
@@ -1695,6 +1698,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 "SELECT * FROM tasks WHERE status != 'archived'"
             ).fetchall())
             ids = [r["id"] for r in rows]
+            ev_by: dict[str, list] = {i: [] for i in ids}
             if not ids:
                 diags_by_task = {}
             else:
@@ -1723,6 +1727,32 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                     if dl:
                         diags_by_task[tid] = dl
 
+            # Board-level orchestration guardrails (fleet mode only).
+            # Read-only: inspects config + active-assignee roster, not one card.
+            try:
+                from hermes_cli import profiles as _profiles_mod
+
+                roster = _profiles_mod.list_profiles()
+            except Exception:
+                roster = None
+            # Links only matter for the review-gate rule; build them for
+            # blocked cards only to avoid a query per task.
+            links_by_task: dict[str, dict] = {}
+            for r in rows:
+                if r["status"] == "blocked":
+                    tid = r["id"]
+                    links_by_task[tid] = {
+                        "children": kb.child_ids(conn, tid),
+                        "parents": kb.parent_ids(conn, tid),
+                    }
+            board_diags = kd.compute_board_diagnostics(
+                rows,
+                profiles=roster,
+                config=diag_config,
+                events_by_task=ev_by,
+                links_by_task=links_by_task,
+            )
+
         # Severity filter.
         sev = getattr(args, "severity", None)
         if sev:
@@ -1732,6 +1762,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                     diags_by_task[tid] = kept
                 else:
                     del diags_by_task[tid]
+            board_diags = [
+                d
+                for d in board_diags
+                if kd.SEVERITY_ORDER.index(d.severity)
+                >= kd.SEVERITY_ORDER.index(sev)
+            ]
 
         # Map task_id → title/status/assignee for the table output.
         meta: dict[str, dict] = {}
@@ -1755,15 +1791,40 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             }
             for tid, dl in diags_by_task.items()
         ]
+        if board_diags:
+            out_json.append({
+                "task_id": "(board)",
+                "scope": "board",
+                "diagnostics": [d.to_dict() for d in board_diags],
+            })
         print(json.dumps(out_json, indent=2, ensure_ascii=False))
         return 0
 
-    if not diags_by_task:
+    if not diags_by_task and not board_diags:
         print("No active diagnostics on this board.")
         return 0
 
+    # Board-level (orchestration/config) guardrails first — they affect the
+    # whole board, not one card.
+    if board_diags:
+        sev_marker = {"warning": "⚠", "error": "!!", "critical": "!!!"}
+        print(
+            f"{len(board_diags)} board-level guardrail warning(s) "
+            f"(orchestration/config):\n"
+        )
+        for d in board_diags:
+            print(f"  {sev_marker.get(d.severity, '?')} [{d.severity}] {d.kind}: {d.title}")
+            if d.detail:
+                print(f"     {d.detail}")
+            for a in d.actions:
+                if a.suggested:
+                    print(f"       → {a.label}")
+        print()
+
     # Human-readable summary: grouped by task, severity-marked, with
     # suggested actions inline.
+    if not diags_by_task:
+        return 0
     sev_marker = {"warning": "⚠", "error": "!!", "critical": "!!!"}
     total = sum(len(dl) for dl in diags_by_task.values())
     print(

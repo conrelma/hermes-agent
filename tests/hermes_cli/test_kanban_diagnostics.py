@@ -748,3 +748,321 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# Board-level guardrails (Packet 7)
+#
+# Fleet-scoped orchestration/config drift signals. Each rule gets a fires +
+# a quiet case; a final test asserts a known-good lab state is completely
+# silent (the "avoid noise" requirement).
+# ---------------------------------------------------------------------------
+
+
+def _kinds(diags):
+    return {d.kind for d in diags}
+
+
+def _kanban_config(**kanban):
+    return {"kanban": kanban}
+
+
+# --- #1 missing_profile_description ---------------------------------------
+
+
+def test_board_missing_profile_description_fires():
+    tasks = [_task(id="t_a", assignee="builder1", status="ready")]
+    profiles = [{"name": "builder1", "description": ""}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    d = [x for x in diags if x.kind == "missing_profile_description"]
+    assert len(d) == 1
+    assert d[0].data["profiles"] == ["builder1"]
+    assert d[0].severity == "warning"
+
+
+def test_board_missing_profile_description_quiet_when_described():
+    tasks = [_task(id="t_a", assignee="builder1", status="ready")]
+    profiles = [{"name": "builder1", "description": "Builds React frontends."}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "missing_profile_description" not in _kinds(diags)
+
+
+def test_board_missing_profile_description_skips_default_and_no_roster():
+    # ``default`` profile legitimately has no description.
+    tasks = [_task(id="t_a", assignee="default", status="ready")]
+    profiles = [{"name": "default", "description": ""}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "missing_profile_description" not in _kinds(diags)
+    # No roster supplied → rule stays silent (can't prove anything).
+    diags = kd.compute_board_diagnostics(tasks, profiles=None, now=1000)
+    assert "missing_profile_description" not in _kinds(diags)
+
+
+# --- #2 unknown_assignee ---------------------------------------------------
+
+
+def test_board_unknown_assignee_fires():
+    tasks = [
+        _task(id="t_a", assignee="typoo", status="ready"),
+        _task(id="t_b", assignee="typoo", status="running"),
+        _task(id="t_c", assignee="real", status="ready"),
+    ]
+    profiles = [{"name": "real", "description": "x"}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    d = [x for x in diags if x.kind == "unknown_assignee"]
+    assert len(d) == 1
+    assert d[0].severity == "error"
+    assert d[0].data["assignees"] == ["typoo"]
+    assert d[0].count == 2  # two active cards on the dead assignee
+
+
+def test_board_unknown_assignee_quiet_when_all_known():
+    tasks = [_task(id="t_a", assignee="real", status="ready")]
+    profiles = [{"name": "real", "description": "x"}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "unknown_assignee" not in _kinds(diags)
+
+
+def test_board_unknown_assignee_ignores_terminal_cards():
+    tasks = [_task(id="t_a", assignee="ghost", status="done")]
+    profiles = [{"name": "real", "description": "x"}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "unknown_assignee" not in _kinds(diags)
+
+
+# --- #3 default_assignee_is_orchestrator -----------------------------------
+
+
+def test_board_default_assignee_literal_default_fires():
+    cfg = _kanban_config(default_assignee="default")
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    d = [x for x in diags if x.kind == "default_assignee_is_orchestrator"]
+    assert len(d) == 1
+
+
+def test_board_default_assignee_equals_orchestrator_fires():
+    cfg = _kanban_config(default_assignee="boss", orchestrator_profile="boss")
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    assert "default_assignee_is_orchestrator" in _kinds(diags)
+
+
+def test_board_default_assignee_quiet_when_empty_or_approved_or_specialist():
+    # Shipped empty default — quiet.
+    assert "default_assignee_is_orchestrator" not in _kinds(
+        kd.compute_board_diagnostics([], config=_kanban_config(default_assignee=""), now=1)
+    )
+    # Explicit opt-in — quiet.
+    cfg = _kanban_config(default_assignee="default", default_assignee_approved=True)
+    assert "default_assignee_is_orchestrator" not in _kinds(
+        kd.compute_board_diagnostics([], config=cfg, now=1)
+    )
+    # Points at a real builder, not the orchestrator — quiet.
+    cfg = _kanban_config(default_assignee="builder1", orchestrator_profile="boss")
+    assert "default_assignee_is_orchestrator" not in _kinds(
+        kd.compute_board_diagnostics([], config=cfg, now=1)
+    )
+
+
+# --- #4 supervisor_missing_runtime_contract --------------------------------
+
+
+def test_board_supervisor_missing_runtime_contract_fires():
+    tasks = [_task(id="t_a", assignee="claudebuilder", status="running")]
+    profiles = [{"name": "claudebuilder", "description": "Builds stuff well."}]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    d = [x for x in diags if x.kind == "supervisor_missing_runtime_contract"]
+    assert len(d) == 1
+    assert d[0].data["profiles"] == ["claudebuilder"]
+
+
+def test_board_supervisor_quiet_when_contract_documented():
+    tasks = [_task(id="t_a", assignee="claudebuilder", status="running")]
+    profiles = [{
+        "name": "claudebuilder",
+        "description": "Supervisor that launches an external Claude Code runtime via run-cli.",
+    }]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "supervisor_missing_runtime_contract" not in _kinds(diags)
+
+
+def test_board_supervisor_quiet_when_not_active():
+    # Supervisor profile exists but isn't assigned to any active card.
+    tasks = [_task(id="t_a", assignee="real", status="ready")]
+    profiles = [
+        {"name": "real", "description": "x"},
+        {"name": "claudebuilder", "description": ""},
+    ]
+    diags = kd.compute_board_diagnostics(tasks, profiles=profiles, now=1000)
+    assert "supervisor_missing_runtime_contract" not in _kinds(diags)
+
+
+# --- #5 decomposer_unavailable ---------------------------------------------
+
+
+def test_board_decomposer_unavailable_fires():
+    cfg = {"auxiliary": {}, "kanban": {"auto_decompose": True}}
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    assert "decomposer_unavailable" in _kinds(diags)
+
+
+def test_board_decomposer_quiet_with_main_model():
+    cfg = {
+        "auxiliary": {},
+        "kanban": {"auto_decompose": True},
+        "model": {"provider": "openrouter", "default": "qwen/qwen3"},
+    }
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    assert "decomposer_unavailable" not in _kinds(diags)
+
+
+def test_board_decomposer_quiet_when_auto_decompose_off():
+    cfg = {"auxiliary": {}, "kanban": {"auto_decompose": False}}
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    assert "decomposer_unavailable" not in _kinds(diags)
+
+
+# --- #6 loop_card_missing_guardrails ---------------------------------------
+
+
+def test_board_loop_card_missing_guardrails_fires():
+    tasks = [_task(
+        id="t_loop", status="ready", assignee="w",
+        title="Monitor the deploy queue continuously",
+        body="Keep watching and react to failures.",
+        max_runtime_seconds=None,
+    )]
+    diags = kd.compute_board_diagnostics(tasks, now=1000)
+    d = [x for x in diags if x.kind == "loop_card_missing_guardrails"]
+    assert len(d) == 1
+    missing = d[0].data["cards"][0]["missing"]
+    assert "verifier" in missing
+    assert "stop-condition" in missing
+    assert "max-time" in missing
+
+
+def test_board_loop_card_quiet_when_guardrails_present():
+    tasks = [_task(
+        id="t_loop", status="ready", assignee="w",
+        title="Monitor the deploy queue continuously",
+        body=(
+            "verifier: qa-lane checks each cycle. stop condition: queue empty "
+            "for 3 cycles. Bounded by max_runtime cap."
+        ),
+        max_runtime_seconds=900,
+    )]
+    diags = kd.compute_board_diagnostics(tasks, now=1000)
+    assert "loop_card_missing_guardrails" not in _kinds(diags)
+
+
+def test_board_loop_card_quiet_for_non_loop_card():
+    tasks = [_task(
+        id="t_plain", status="ready", assignee="w",
+        title="Fix the login button colour",
+        body="Change it to blue.",
+    )]
+    diags = kd.compute_board_diagnostics(tasks, now=1000)
+    assert "loop_card_missing_guardrails" not in _kinds(diags)
+
+
+def test_board_loop_card_max_time_satisfied_by_column():
+    # max_runtime_seconds set on the row satisfies the max-time guardrail even
+    # if the body doesn't mention it.
+    tasks = [_task(
+        id="t_loop", status="ready", assignee="w",
+        title="Autonomous watcher",
+        body="verifier lane checks. stop condition: done.",
+        max_runtime_seconds=600,
+    )]
+    diags = kd.compute_board_diagnostics(tasks, now=1000)
+    assert "loop_card_missing_guardrails" not in _kinds(diags)
+
+
+# --- #7 review_required_no_gate --------------------------------------------
+
+
+def test_board_review_required_no_gate_fires():
+    tasks = [_task(id="t_rev", status="blocked", assignee="w")]
+    events_by_task = {
+        "t_rev": [_event("blocked", ts=100, reason="review-required: needs a gate")]
+    }
+    links_by_task = {"t_rev": {"children": [], "parents": []}}
+    diags = kd.compute_board_diagnostics(
+        tasks, now=1000,
+        events_by_task=events_by_task, links_by_task=links_by_task,
+    )
+    d = [x for x in diags if x.kind == "review_required_no_gate"]
+    assert len(d) == 1
+    assert d[0].data["task_ids"] == ["t_rev"]
+
+
+def test_board_review_required_quiet_when_linked():
+    tasks = [_task(id="t_rev", status="blocked", assignee="w")]
+    events_by_task = {
+        "t_rev": [_event("blocked", ts=100, reason="review-required: x")]
+    }
+    links_by_task = {"t_rev": {"children": ["t_gate"], "parents": []}}
+    diags = kd.compute_board_diagnostics(
+        tasks, now=1000,
+        events_by_task=events_by_task, links_by_task=links_by_task,
+    )
+    assert "review_required_no_gate" not in _kinds(diags)
+
+
+def test_board_review_required_quiet_without_context():
+    # No event/link maps → rule stays silent.
+    tasks = [_task(id="t_rev", status="blocked", assignee="w")]
+    diags = kd.compute_board_diagnostics(tasks, now=1000)
+    assert "review_required_no_gate" not in _kinds(diags)
+
+
+def test_board_review_required_quiet_for_non_review_block():
+    tasks = [_task(id="t_dep", status="blocked", assignee="w")]
+    events_by_task = {
+        "t_dep": [_event("blocked", ts=100, reason="waiting on upstream API")]
+    }
+    links_by_task = {"t_dep": {"children": [], "parents": []}}
+    diags = kd.compute_board_diagnostics(
+        tasks, now=1000,
+        events_by_task=events_by_task, links_by_task=links_by_task,
+    )
+    assert "review_required_no_gate" not in _kinds(diags)
+
+
+# --- known-good lab state is completely quiet ------------------------------
+
+
+def test_board_known_good_lab_state_is_quiet():
+    """A clean single-profile lab board with a main model, no loop cards,
+    and an empty default_assignee should produce ZERO board diagnostics."""
+    tasks = [
+        _task(id="t_a", assignee="default", status="ready",
+              title="Write a script", body="A normal one-shot task."),
+        _task(id="t_b", assignee="worker", status="running",
+              title="Build a page", body="Static build."),
+    ]
+    profiles = [
+        {"name": "default", "description": ""},
+        {"name": "worker", "description": "General builder."},
+    ]
+    config = {
+        "auxiliary": {},
+        "kanban": {"auto_decompose": True, "default_assignee": ""},
+        "model": {"provider": "openrouter", "default": "qwen/qwen3"},
+    }
+    diags = kd.compute_board_diagnostics(
+        tasks, profiles=profiles, config=config, now=1000,
+        events_by_task={"t_a": [], "t_b": []}, links_by_task={},
+    )
+    assert diags == [], _kinds(diags)
+
+
+def test_board_broken_rule_is_isolated(monkeypatch):
+    """A crashing board rule must not take down the whole compute call."""
+    def _bad(tasks, profiles_map, config, now):
+        raise RuntimeError("synthetic board rule bug")
+
+    monkeypatch.setattr(kd, "_BOARD_RULES", [_bad] + kd._BOARD_RULES)
+    cfg = _kanban_config(default_assignee="default")
+    diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
+    # The good rule still fires despite the broken one.
+    assert "default_assignee_is_orchestrator" in _kinds(diags)
