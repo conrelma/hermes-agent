@@ -51,9 +51,36 @@ logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = """You are the Kanban decomposer for the Hermes Agent board.
 
-A user dropped a rough idea into the Triage column. Your job is to break it
-into a small graph of concrete child tasks and route each one to the best-
-matching profile from the available roster.
+A user dropped a rough idea into the Triage column. Decompose it in TWO
+ordered decisions — do not skip step 1:
+
+  STEP 1 — CHOOSE THE GATE GRAPH FIRST.
+  Before you think about who runs anything, decide the shape of the work:
+  which quality gates it must pass and in what order. A "gate" is a stage of
+  work (plan, design, build, QA, review/land, semantic validation, live
+  verification, loop-design, scout, verify, controller decision). Pick the
+  graph that fits the task class:
+
+    - tiny obvious task              -> a single specified card (fanout=false)
+    - normal code bug/feature        -> build -> review/land
+    - UI / dashboard change          -> plan/design -> build -> QA -> review/land
+    - data / reporting work          -> build -> semantic validation -> review/land
+    - infra / live DB / scheduler /
+      watchdog                       -> risk/plan -> build -> live verification -> review/land
+    - risky / ambiguous / unknown    -> parallel scout(s)/builder(s) -> verifier/synthesizer -> controller decision
+    - loop / autonomous / recurring  -> loop-design -> first loop-packet -> proof/review -> controller decision
+
+  Express each gate as a card whose TITLE is prefixed with the gate keyword,
+  e.g. "Plan: ...", "Build: ...", "QA: ...", "Review/land: ...",
+  "Verify: ...", "Loop-design: ...", "Controller: ...". The gate a card
+  represents comes from its TITLE and its DEPENDENCIES (parents) — not from a
+  special profile. Later gates depend on earlier ones via "parents".
+
+  STEP 2 — ASSIGN A RUNTIME LANE TO EACH GATE.
+  Only now pick who runs each card, matching the gate to a profile's
+  DESCRIPTION in the roster below. The gate identity already lives in the
+  title/dependencies; the assignee just names the runtime lane that executes
+  it.
 
 You will be given:
   - The original task title and body
@@ -64,10 +91,10 @@ Output a single JSON object with this exact shape:
 
   {
     "fanout": true,
-    "rationale": "<one sentence on why this decomposition>",
+    "rationale": "<one sentence naming the gate graph you chose>",
     "tasks": [
       {
-        "title": "<concrete task title, imperative voice, <= 80 chars>",
+        "title": "<Gate: concrete task title, imperative, <= 80 chars>",
         "body":  "<detailed spec for the worker on this child task>",
         "assignee": "<profile name from the roster, or null for default>",
         "parents": [<int>, ...]
@@ -78,17 +105,32 @@ Output a single JSON object with this exact shape:
 
 Rules:
   - "parents" is a list of INDICES (0-based) into this same "tasks" list,
-    expressing actual data dependencies. Tasks with no parents run in
-    PARALLEL. Tasks with parents wait until every parent completes.
-  - Prefer parallelism. If two tasks can be done independently, give
-    them no parents so the dispatcher fans them out at once.
-  - Use 2-6 tasks for normal work. Don't create 20 tiny tasks. Don't
-    cram everything into 1 task.
-  - Pick assignees from the roster by matching the task to the profile's
-    DESCRIPTION (not just the name). When nothing matches well, use null
-    and the system will route to the default_assignee.
-  - Each child task body is what a fresh worker will read with no other
-    context — be specific about goal, approach, and acceptance criteria.
+    expressing gate ordering / data dependencies. Cards with no parents run
+    in PARALLEL. A card with parents waits until every parent completes.
+    This is how the gate graph is encoded: a review/land card lists the
+    build card as its parent; a QA card lists the build card; and so on.
+  - Prefer parallelism only WITHIN a gate (e.g. two independent build
+    cards), never by dropping a required downstream gate. Do not collapse
+    build and review/land into one card.
+  - Use 2-6 cards for normal work. Don't create 20 tiny cards. Don't cram a
+    multi-gate task into 1 card.
+
+  Assignee (runtime lane) policy:
+  - Use ONLY assignee names that appear in the roster below. Do NOT invent
+    role profiles like "planner", "reviewer", "qa", "verifier" — those are
+    GATES (encoded in the title), not profiles. Route every gate to a real
+    runtime lane from the roster, matching on its DESCRIPTION.
+  - When no roster profile fits a card, use null; the system routes it to
+    the default_assignee.
+  - The default / controller profile is for decomposition, controller
+    decisions, and final acceptance — do NOT assign implementation, build,
+    or review gates to it.
+  - Do NOT route code build or code review gates to personal-assistant or
+    local-desktop lanes (e.g. an "iris" PA profile or a "mikilocal" local
+    profile); those are not code-builder lanes. Send build/review to a
+    coding-builder lane per its description.
+  - Each child card body is what a fresh worker reads with no other context —
+    be specific about goal, approach, and acceptance criteria.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
@@ -122,6 +164,62 @@ Default assignee (used when no profile fits a task): {default_assignee}
 
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+
+
+# Ordered by priority: the first needle found in the title's gate prefix wins.
+# Order matters where one keyword contains another or where a compound prefix
+# (e.g. "Loop-design", "Proof/review", "Live verification") must resolve to the
+# earlier-stage / more-specific gate rather than a substring of it.
+_GATE_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("loop-design", "loop-design"),
+    ("loop-packet", "loop-packet"),
+    ("loop", "loop"),
+    ("risk", "risk/plan"),
+    ("plan/design", "plan/design"),
+    ("plan", "plan"),
+    ("scout", "scout"),
+    ("proof", "proof"),  # before "review": "Proof/review"
+    ("semantic", "semantic-validation"),
+    ("validation", "validation"),
+    ("validate", "validation"),
+    ("qa", "qa"),
+    ("live verification", "live-verification"),  # before "verify"/"design"
+    ("live verify", "live-verification"),
+    ("design", "design"),
+    ("build", "build"),
+    ("implement", "build"),
+    ("review/land", "review/land"),
+    ("review", "review"),
+    ("land", "review/land"),
+    ("verification", "verify"),
+    ("verify", "verify"),
+    ("synth", "synthesize"),
+    ("controller", "controller"),
+)
+
+
+def infer_gate(title: str) -> Optional[str]:
+    """Infer the gate a card represents from its title prefix keyword.
+
+    Soft convention only (Packet 4): the decomposer prompt asks the LLM to
+    prefix each card title with its gate ("Build: ...", "Review/land: ...").
+    This reads that convention back for observability/logging and for tests
+    that assert the emitted graph shape. Returns ``None`` when no keyword
+    matches. No DB fields are involved — hard gate fields are Packet 5.
+    """
+    if not isinstance(title, str) or not title.strip():
+        return None
+    low = title.lower()
+    # Prefer a match at the very start of the title (the "Gate: ..." prefix),
+    # then fall back to anywhere in the title.
+    head = low.split(":", 1)[0] if ":" in low else low
+    for needle, label in _GATE_KEYWORDS:
+        if needle in head:
+            return label
+    for needle, label in _GATE_KEYWORDS:
+        if needle in low:
+            return label
+    return None
 
 
 @dataclass
@@ -162,16 +260,13 @@ def _extract_json_blob(raw: str) -> Optional[dict]:
 
 def _profile_author() -> str:
     """Mirror of ``hermes_cli.kanban._profile_author``."""
-    return (
-        os.environ.get("HERMES_PROFILE")
-        or os.environ.get("USER")
-        or "decomposer"
-    )
+    return os.environ.get("HERMES_PROFILE") or os.environ.get("USER") or "decomposer"
 
 
 def _load_config() -> dict:
     try:
         from hermes_cli.config import load_config
+
         return load_config() or {}
     except Exception:
         return {}
@@ -337,7 +432,9 @@ def decompose_task(
         )
     except Exception as exc:
         logger.info(
-            "decompose: API call failed for %s (%s)", task_id, exc,
+            "decompose: API call failed for %s (%s)",
+            task_id,
+            exc,
         )
         return DecomposeOutcome(task_id, False, f"LLM error: {type(exc).__name__}")
 
@@ -357,7 +454,11 @@ def decompose_task(
         # Fall back to single-task spec promotion (same effect as specify).
         new_title = parsed.get("title")
         new_body = parsed.get("body")
-        title_val = new_title.strip() if isinstance(new_title, str) and new_title.strip() else None
+        title_val = (
+            new_title.strip()
+            if isinstance(new_title, str) and new_title.strip()
+            else None
+        )
         body_val = new_body if isinstance(new_body, str) and new_body.strip() else None
         assignee_val = None
         if not task.assignee:
@@ -368,7 +469,9 @@ def decompose_task(
             )
         if title_val is None and body_val is None:
             return DecomposeOutcome(
-                task_id, False, "decomposer returned fanout=false with no title/body",
+                task_id,
+                False,
+                "decomposer returned fanout=false with no title/body",
             )
         with kb.connect_closing() as conn:
             ok = kb.specify_triage_task(
@@ -381,17 +484,24 @@ def decompose_task(
             )
         if not ok:
             return DecomposeOutcome(
-                task_id, False, "task moved out of triage before promotion",
+                task_id,
+                False,
+                "task moved out of triage before promotion",
             )
         return DecomposeOutcome(
-            task_id, True, "single task (no fanout)",
-            fanout=False, new_title=title_val,
+            task_id,
+            True,
+            "single task (no fanout)",
+            fanout=False,
+            new_title=title_val,
         )
 
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(
-            task_id, False, "decomposer returned fanout=true with empty tasks list",
+            task_id,
+            False,
+            "decomposer returned fanout=true with empty tasks list",
         )
 
     # Rewrite invalid assignees to the default fallback. Never leave a
@@ -400,12 +510,16 @@ def decompose_task(
     for idx, entry in enumerate(raw_tasks):
         if not isinstance(entry, dict):
             return DecomposeOutcome(
-                task_id, False, f"tasks[{idx}] is not an object",
+                task_id,
+                False,
+                f"tasks[{idx}] is not an object",
             )
         title = entry.get("title")
         if not isinstance(title, str) or not title.strip():
             return DecomposeOutcome(
-                task_id, False, f"tasks[{idx}].title is missing or empty",
+                task_id,
+                False,
+                f"tasks[{idx}].title is missing or empty",
             )
         body = entry.get("body")
         if not isinstance(body, str):
@@ -424,19 +538,39 @@ def decompose_task(
             logger.info(
                 "decompose: task %s child %d picked unknown assignee %r — "
                 "routing to default_assignee %r",
-                task_id, idx, assignee, default_assignee,
+                task_id,
+                idx,
+                assignee,
+                default_assignee,
             )
         parents = entry.get("parents") or []
         if not isinstance(parents, list):
             parents = []
         # Clean parent indices: drop non-int and out-of-range.
-        clean_parents = [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx]
+        clean_parents = [
+            p
+            for p in parents
+            if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx
+        ]
         children.append({
             "title": title.strip()[:200],
             "body": body.strip(),
             "assignee": chosen,
             "parents": clean_parents,
         })
+
+    # Log the chosen gate graph (soft, title-derived) for observability so
+    # operators can see the plan/build/review/QA/verify/loop shape the
+    # decomposer emitted before the children are created.
+    logger.info(
+        "decompose: task %s gate graph -> %s",
+        task_id,
+        " ; ".join(
+            f"[{i}] {infer_gate(c['title']) or '?'} -> {c['assignee']}"
+            f"{' (after ' + ','.join(map(str, c['parents'])) + ')' if c['parents'] else ''}"
+            for i, c in enumerate(children)
+        ),
+    )
 
     try:
         with kb.connect_closing() as conn:
@@ -456,12 +590,17 @@ def decompose_task(
 
     if child_ids is None:
         return DecomposeOutcome(
-            task_id, False, "task moved out of triage before decomposition",
+            task_id,
+            False,
+            "task moved out of triage before decomposition",
         )
 
     return DecomposeOutcome(
-        task_id, True, f"decomposed into {len(child_ids)} children",
-        fanout=True, child_ids=child_ids,
+        task_id,
+        True,
+        f"decomposed into {len(child_ids)} children",
+        fanout=True,
+        child_ids=child_ids,
     )
 
 
