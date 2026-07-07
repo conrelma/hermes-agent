@@ -132,6 +132,18 @@ Rules:
   - Each child card body is what a fresh worker reads with no other context —
     be specific about goal, approach, and acceptance criteria.
 
+  Optional per-card HARD FIELDS (advanced — omit entirely for normal work):
+  A task object may ALSO carry any of these safe fields to make its gate
+  enforceable instead of prose-only. Use them only when clearly useful:
+    - "skills": ["name", ...]         force-load these skill bundles for the card
+    - "max_runtime_seconds": <int>    hard runtime cap before the worker is killed
+    - "max_retries": <int>            per-card failure-retry budget
+    - "goal_mode": true               run the card as a bounded goal loop
+    - "goal_max_turns": <int>         turn budget when goal_mode is true
+    - "moa_synthesis_required": true  require a mixture-of-agents synthesis gate
+    - "idempotency_key": "<str>"      dedupe key for the created card
+  Any other field is ignored. Do NOT invent fields not listed here.
+
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
 
@@ -552,12 +564,22 @@ def decompose_task(
             for p in parents
             if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx
         ]
-        children.append({
+        child = {
             "title": title.strip()[:200],
             "body": body.strip(),
             "assignee": chosen,
             "parents": clean_parents,
-        })
+        }
+        # Carry through only the safe hard gate fields the decomposer LLM may
+        # emit (runtime cap, retry cap, forced skill, bounded goal loop, MoA
+        # synthesis gate, idempotency). This is the strip point for arbitrary
+        # LLM-supplied fields: any key NOT in the allow-list is dropped here and
+        # never reaches a DB write. kb.decompose_triage_task then validates the
+        # values and fail-closes on anything malformed.
+        for key in kb.CHILD_HARD_FIELD_KEYS:
+            if key in entry:
+                child[key] = entry[key]
+        children.append(child)
 
     # Log the chosen gate graph (soft, title-derived) for observability so
     # operators can see the plan/build/review/QA/verify/loop shape the
