@@ -1200,3 +1200,73 @@ def test_board_broken_rule_is_isolated(monkeypatch):
     diags = kd.compute_board_diagnostics([], config=cfg, now=1000)
     # The good rule still fires despite the broken one.
     assert "default_assignee_is_orchestrator" in _kinds(diags)
+
+
+# ---------------------------------------------------------------------------
+# Integration — the real `hermes kanban diagnostics` CLI path builds the
+# link map. Regression for the Packet 9 continuation defect: the CLI only
+# built links_by_task for blocked cards, so a decomposed loop root sitting
+# in scheduled/ready/todo still fired loop_card_missing_guardrails because
+# rule #6's suppression never saw its children.
+# ---------------------------------------------------------------------------
+
+
+def _board_diag_kinds_via_cli(capsys) -> list[str]:
+    """Run `_cmd_diagnostics --json` and return the board-scope diag kinds."""
+    import argparse
+    import json as _json
+
+    from hermes_cli import kanban
+
+    rc = kanban._cmd_diagnostics(
+        argparse.Namespace(task=None, severity=None, json=True)
+    )
+    assert rc == 0
+    out = _json.loads(capsys.readouterr().out)
+    kinds: list[str] = []
+    for entry in out:
+        if entry.get("scope") == "board":
+            kinds.extend(d["kind"] for d in entry.get("diagnostics", []))
+    return kinds
+
+
+def test_cli_loop_root_scheduled_with_child_suppressed(kanban_home, capsys):
+    conn = kb.connect()
+    try:
+        root = kb.create_task(
+            conn,
+            title="ROOT: run the orchestration loop until the backlog is clear",
+            body="Autonomous loop over the packet backlog.",
+            assignee="w",
+        )
+        child = kb.create_task(conn, title="packet 1", assignee="w", created_by="w")
+        kb.link_tasks(conn, root, child)
+        # Park the loop root in scheduled — the status the CLI used to skip.
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'scheduled' WHERE id = ?", (root,))
+    finally:
+        conn.close()
+
+    kinds = _board_diag_kinds_via_cli(capsys)
+    # Decomposed loop root (has a child) must NOT fire through the CLI path.
+    assert "loop_card_missing_guardrails" not in kinds, kinds
+
+
+def test_cli_loop_root_scheduled_no_child_still_fires(kanban_home, capsys):
+    # Guard the other direction: an undecomposed loop root still warns, so the
+    # fix suppresses only the false positive, not the real signal.
+    conn = kb.connect()
+    try:
+        root = kb.create_task(
+            conn,
+            title="ROOT: run the orchestration loop until the backlog is clear",
+            body="Autonomous loop over the packet backlog.",
+            assignee="w",
+        )
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'scheduled' WHERE id = ?", (root,))
+    finally:
+        conn.close()
+
+    kinds = _board_diag_kinds_via_cli(capsys)
+    assert "loop_card_missing_guardrails" in kinds, kinds
