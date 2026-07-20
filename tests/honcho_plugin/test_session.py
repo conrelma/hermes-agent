@@ -330,6 +330,42 @@ class TestPeerLookupHelpers:
         assert "fallback hit" in result
         peer_obj.search.assert_called_once()
 
+    def test_search_context_falls_back_to_unfiltered_search_when_perspective_returns_empty(self):
+        """Honcho 3.0.11 silently returns [] for `peer_perspective` on AI
+        peers (the perspective filter is only honored for human peers).
+        The peer-authored fallback is peer-scoped and shares the same
+        perspective-scoping blind spot. Fall back to an unfiltered
+        workspace search so the runtime tool surfaces real data instead
+        of SEARCH_NOT_FOUND.
+        """
+        mgr, session = self._make_cached_manager()
+        honcho_client = MagicMock()
+        # First call: perspective-scoped returns [].
+        # Second call (fallback B): unfiltered returns hits.
+        honcho_client.search.side_effect = [
+            [],  # peer_perspective=luci returns 0 hits
+            [  # unfiltered returns real hits
+                SimpleNamespace(content="Robert runs neuralancer", peer_id="hermes", session_id="s-old", id="m1"),
+                SimpleNamespace(content="I founded neuralancer in 2019", peer_id="robert", session_id="s-old", id="m2"),
+            ],
+        ]
+        peer_obj = MagicMock()
+        peer_obj.search.return_value = []  # peer-scoped fallback also empty
+        mgr._get_or_create_peer = MagicMock(return_value=peer_obj)
+
+        with patch.object(HonchoSessionManager, "honcho", new_callable=lambda: property(lambda s: honcho_client)):
+            result = mgr.search_context(session.key, "neuralancer", peer=session.assistant_peer_id)
+
+        # The unfiltered-fallback call returned real data.
+        assert "Robert runs neuralancer" in result
+        assert "neuralancer in 2019" in result
+        # Both attempts hit the workspace search: perspective, then unfiltered.
+        assert honcho_client.search.call_count == 2
+        first_kwargs = honcho_client.search.call_args_list[0].kwargs
+        second_kwargs = honcho_client.search.call_args_list[1].kwargs
+        assert first_kwargs["filters"] == {"peer_perspective": session.assistant_peer_id}
+        assert "filters" not in second_kwargs or second_kwargs.get("filters") is None
+
     def test_get_prefetch_context_fetches_user_and_ai_from_peer_api(self):
         mgr, session = self._make_cached_manager()
         user_peer = MagicMock()

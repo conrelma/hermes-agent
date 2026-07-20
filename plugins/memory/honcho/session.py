@@ -1153,6 +1153,16 @@ class HonchoSessionManager:
         char_budget = max(200, int(max_tokens) * 4)
         limit = max(3, min(20, char_budget // 300))
 
+        messages: list = []
+        # Primary path: peer_perspective filter — Honcho v3 cross-session
+        # message search scoped to messages visible from the target peer's
+        # view. On Honcho 3.0.11 this silently returns [] when the
+        # perspective peer is the AI peer (assistant_peer_id) — the
+        # backend's perspective filter is only honored for human peers,
+        # so an `honcho_search(peer="ai")` call returns nothing even
+        # though the underlying messages exist and a global search finds
+        # them. Without a fallback the runtime tool surfaces
+        # SEARCH_NOT_FOUND even when the data is present in storage.
         try:
             messages = self.honcho.search(
                 q,
@@ -1161,13 +1171,31 @@ class HonchoSessionManager:
             )
         except Exception as e:
             logger.debug("Honcho message search failed (peer_perspective=%s): %s", peer_id, e)
-            # Fall back to peer-authored search if the perspective filter is
-            # unsupported by the running Honcho version.
+
+        # Fallback A: peer-authored search (the existing exception fallback
+        # path, also used when the perspective filter is unsupported by the
+        # running Honcho version).
+        if not messages:
             try:
                 peer_obj = self._get_or_create_peer(peer_id)
                 messages = peer_obj.search(q, limit=limit)
             except Exception as e2:
                 logger.debug("Honcho peer search fallback also failed: %s", e2)
+
+        # Fallback B: unfiltered workspace search. The Honcho 3.0.11
+        # `peer_perspective` filter is only meaningful for the human peer
+        # (elmar). When the caller asked for the AI peer's view (or any
+        # peer whose perspective the backend can't resolve), the filter
+        # silently returns []. The data is still in storage — surface it
+        # through an unfiltered RRF-ranked search so the runtime tool
+        # returns something instead of an empty result. The downstream
+        # formatter still annotates messages with their author and
+        # session id so the caller can disambiguate.
+        if not messages:
+            try:
+                messages = self.honcho.search(q, limit=limit)
+            except Exception as e3:
+                logger.debug("Honcho unfiltered search fallback failed: %s", e3)
                 return ""
 
         if not messages:
