@@ -44,6 +44,7 @@ import errno
 import hashlib
 import hmac
 import json
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
@@ -1009,6 +1010,12 @@ class APIServerAdapter(BasePlatformAdapter):
         # Shutdown counts this reservation so the request cannot slip through
         # the drain between its first await and _run_agent()/task registration.
         self._pending_agent_requests: int = 0
+        # ELM-716 exact-session wake endpoint: process-local mutual exclusion
+        # (per session_id) and bounded idempotency (per session_id+event_id).
+        # The PKA feedback bus remains the durable retry/dedup/dead-letter
+        # owner; this state is deliberately process-local MVP only.
+        self._wake_session_inflight: "set[str]" = set()
+        self._wake_results: "OrderedDict[tuple[str, str], Dict[str, Any]]" = OrderedDict()
 
     def active_agent_work_count(self) -> int:
         """Return all live agent work owned by this API adapter.
@@ -1495,6 +1502,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+            ("POST", "/api/sessions/{session_id}/wake", self._handle_session_wake),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             ("POST", "/v1/responses", self._handle_responses),
             ("GET", "/v1/responses/{response_id}", self._handle_get_response),
@@ -2035,6 +2043,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_chat": True,
                 "session_chat_streaming": True,
                 "session_fork": True,
+                "session_wake": True,
                 "admin_config_rw": False,
                 "jobs_admin": False,
                 "memory_write_api": False,
@@ -2067,6 +2076,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_fork": {"method": "POST", "path": "/api/sessions/{session_id}/fork"},
                 "session_chat": {"method": "POST", "path": "/api/sessions/{session_id}/chat"},
                 "session_chat_stream": {"method": "POST", "path": "/api/sessions/{session_id}/chat/stream"},
+                "session_wake": {"method": "POST", "path": "/api/sessions/{session_id}/wake"},
             },
         })
 
@@ -2465,6 +2475,190 @@ class APIServerAdapter(BasePlatformAdapter):
             return web.json_response(_openai_error(str(exc), code="invalid_title"), status=400)
         fork = await asyncio.to_thread(db.get_session, fork_id) or {"id": fork_id, "parent_session_id": source_id}
         return web.json_response({"object": "hermes.session", "session": self._session_response(fork)}, status=201)
+
+    # ------------------------------------------------------------------
+    # Exact-session wake (ELM-716)
+    # ------------------------------------------------------------------
+    # Bounded process-local idempotency window + cap. The PKA feedback bus
+    # remains the durable retry / dedup / dead-letter owner; this process-local
+    # store only exists so a retried wake within the window does not run or send
+    # a second time. Documented limitation: not durable across restarts.
+    _WAKE_IDEM_TTL = 300
+    _WAKE_IDEM_MAX = 1000
+
+    @staticmethod
+    def _wake_non_push_platforms() -> "frozenset":
+        # HTTP-callback / local-only platforms a wake cannot push a reply back
+        # through. Built lazily to avoid an import-time dependency on
+        # gateway.config; fail-closed membership check below.
+        from gateway.config import Platform
+        return frozenset({
+            Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK,
+            Platform.MSGRAPH_WEBHOOK,
+        })
+
+    def _wake_purge_results(self) -> None:
+        now = time.time()
+        expired = [k for k, v in self._wake_results.items() if now - v["ts"] > self._WAKE_IDEM_TTL]
+        for k in expired:
+            self._wake_results.pop(k, None)
+        while len(self._wake_results) > self._WAKE_IDEM_MAX:
+            self._wake_results.popitem(last=False)
+
+    @staticmethod
+    def _wake_receipt(session_id: str, event_id: str, outcome: str, *,
+                      reason: Optional[str] = None, retryable: Optional[bool] = None,
+                      delivered: bool = False, platform: Optional[str] = None,
+                      reply_length: int = 0) -> Dict[str, Any]:
+        """Structured wake receipt. Names the exact session id; never leaks
+        chat_id / thread_id / session_key, platform tokens or routing indexes."""
+        receipt: Dict[str, Any] = {
+            "object": "hermes.session.wake",
+            "session_id": session_id,
+            "event_id": event_id,
+            "outcome": outcome,
+            "delivered": delivered,
+        }
+        if reason is not None:
+            receipt["reason"] = reason
+        if retryable is not None:
+            receipt["retryable"] = retryable
+        if platform is not None:
+            receipt["platform"] = platform
+        if reply_length:
+            receipt["reply_length"] = reply_length
+        return receipt
+
+    async def _resolve_wake_target(self, session_id: str, runner: Optional[Any]):
+        """Resolve an exact stored session to ``(SessionSource, live adapter)``.
+
+        Returns ``(source, adapter, None)`` on a proven route, or
+        ``(None, None, (reason, http_status, retryable))`` for any fail-closed
+        rejection. Never falls back to another session, profile or recipient.
+        """
+        session, err = await self._get_existing_session_or_404(session_id)
+        if err is not None:
+            if getattr(err, "status", 404) == 503:
+                return None, None, ("session_db_unavailable", 503, True)
+            return None, None, ("session_not_found", 404, False)
+        if session.get("ended_at"):
+            return None, None, ("session_ended", 409, False)
+        origin_json = session.get("origin_json")
+        if not origin_json:
+            return None, None, ("session_unbound", 409, False)
+        try:
+            from gateway.session import SessionSource
+            source = SessionSource.from_dict(json.loads(origin_json))
+        except Exception:
+            logger.warning("Wake target %s has unparseable origin_json", session_id)
+            return None, None, ("session_unbound", 409, False)
+        if source.platform in self._wake_non_push_platforms():
+            return None, None, ("api_only_session", 409, False)
+        if runner is None:
+            return None, None, ("runner_unavailable", 503, True)
+        adapters = getattr(runner, "adapters", {}) or {}
+        adapter = adapters.get(source.platform)
+        if adapter is None or not hasattr(adapter, "send"):
+            return None, None, ("adapter_unavailable", 409, False)
+        # Wrong-profile guard (multiplex). Reject a clear mismatch between the
+        # session's bound profile and the profile this gateway is serving.
+        sess_profile = getattr(source, "profile", None) or session.get("profile_name") or "default"
+        gw_profile = getattr(runner, "profile", None) or getattr(getattr(runner, "config", None), "profile", None)
+        if gw_profile and gw_profile not in {"default", None, ""} and sess_profile not in {"default", None, "", gw_profile}:
+            return None, None, ("wrong_profile", 409, False)
+        return source, adapter, None
+
+    @_admit_api_agent_request
+    async def _handle_session_wake(self, request: "web.Request") -> "web.Response":
+        """POST /api/sessions/{session_id}/wake — wake one exact stored session.
+
+        Resolves the exact stored session to its original live messaging adapter,
+        runs one assistant turn on the supplied wake text, and pushes the reply
+        back through that original adapter (e.g. the Telegram chat/thread route)
+        rather than only returning it over HTTP. Fail-closed: when the exact
+        session, profile or route cannot be proven there is no fallback recipient.
+
+        MVP scope (ELM-716): process-local mutual exclusion + idempotency only.
+        Durable retry / dedup / dead-letter remain owned by the PKA feedback bus.
+        """
+        session_id = (request.match_info.get("session_id") or "").strip()
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        event_id = body.get("event_id")
+        wake_text = body.get("wake_text")
+        if wake_text is None:
+            wake_text = body.get("message")
+        if not isinstance(event_id, str) or not event_id.strip():
+            return web.json_response(_openai_error("event_id is required and must be a non-empty string", code="invalid_event_id"), status=400)
+        if not isinstance(wake_text, str) or not wake_text.strip():
+            return web.json_response(_openai_error("wake_text is required and must be a non-empty string", code="invalid_wake_text"), status=400)
+        event_id = event_id.strip()
+        wake_text = wake_text.strip()
+
+        runner = self.gateway_runner or request.app.get("gateway_runner")
+        idem_key = (session_id, event_id)
+
+        # Idempotency: a sequential retry with the same (session, event) returns
+        # the prior accepted result and never runs/sends twice.
+        self._wake_purge_results()
+        prior = self._wake_results.get(idem_key)
+        if prior is not None:
+            receipt = dict(prior["receipt"])
+            receipt["outcome"] = "duplicate"
+            return web.json_response(receipt, status=200)
+
+        # Per-session mutual exclusion (wake vs wake), non-blocking. The aiohttp
+        # server runs on a single event loop, so set membership is atomic: a busy
+        # exact session gets a clear retryable response instead of racing.
+        if session_id in self._wake_session_inflight:
+            return web.json_response(self._wake_receipt(
+                session_id, event_id, "rejected", reason="session_busy", retryable=True, delivered=False), status=409)
+        self._wake_session_inflight.add(session_id)
+        try:
+            # Re-check idempotency under the mutex (two near-simultaneous retries).
+            prior = self._wake_results.get(idem_key)
+            if prior is not None:
+                receipt = dict(prior["receipt"])
+                receipt["outcome"] = "duplicate"
+                return web.json_response(receipt, status=200)
+
+            source, adapter, reject = await self._resolve_wake_target(session_id, runner)
+            if reject is not None:
+                reason, status, retryable = reject
+                return web.json_response(self._wake_receipt(
+                    session_id, event_id, "rejected", reason=reason, retryable=retryable, delivered=False), status=status)
+
+            from gateway.platforms.base import MessageEvent
+            # internal=True mirrors the handoff watcher (run.py:_handoff_watcher):
+            # a synthetic turn that bypasses inbound user authorization because the
+            # caller already proved API bearer auth and we resolved the exact route.
+            event = MessageEvent(text=wake_text, source=source, internal=True)
+            response_text = await runner._handle_message(event)
+            delivered = False
+            reply_length = 0
+            if response_text:
+                reply_length = len(response_text)
+                send_metadata = {"thread_id": source.thread_id} if source.thread_id else None
+                result = await adapter.send(
+                    chat_id=str(source.chat_id),
+                    content=response_text,
+                    metadata=send_metadata,
+                )
+                delivered = bool(getattr(result, "success", True))
+                if not delivered:
+                    retryable = bool(getattr(result, "retryable", False))
+                    return web.json_response(self._wake_receipt(
+                        session_id, event_id, "rejected", reason="send_failed", retryable=retryable, delivered=False), status=502)
+
+            platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
+            receipt = self._wake_receipt(
+                session_id, event_id, "delivered", delivered=delivered,
+                platform=platform_name, reply_length=reply_length)
+            self._wake_results[idem_key] = {"ts": time.time(), "receipt": receipt}
+            return web.json_response(receipt, status=200)
+        finally:
+            self._wake_session_inflight.discard(session_id)
 
     @_admit_api_agent_request
     async def _handle_session_chat(self, request: "web.Request") -> "web.Response":
