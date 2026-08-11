@@ -3699,16 +3699,26 @@ class APIServerAdapter(BasePlatformAdapter):
     def _wake_receipt(session_id: str, event_id: str, outcome: str, *,
                       reason: Optional[str] = None, retryable: Optional[bool] = None,
                       delivered: bool = False, platform: Optional[str] = None,
-                      reply_length: int = 0) -> Dict[str, Any]:
-        """Structured wake receipt. Names the exact session id; never leaks
-        chat_id / thread_id / session_key, platform tokens or routing indexes."""
+                      reply_length: int = 0,
+                      resolved_session_id: Optional[str] = None,
+                      lineage_reason: Optional[str] = None) -> Dict[str, Any]:
+        """Structured wake receipt. Names both the requested and the resolved
+        session id (they differ only when a compression-ended parent was resolved
+        to its live continuation tip) plus a non-secret lineage reason. Never
+        leaks chat_id / thread_id / session_key, platform tokens or routing
+        indexes."""
+        resolved = resolved_session_id if resolved_session_id is not None else session_id
         receipt: Dict[str, Any] = {
             "object": "hermes.session.wake",
-            "session_id": session_id,
+            "session_id": session_id,  # == requested_session_id (back-compat)
+            "requested_session_id": session_id,
+            "resolved_session_id": resolved,
             "event_id": event_id,
             "outcome": outcome,
             "delivered": delivered,
         }
+        if lineage_reason:
+            receipt["lineage_reason"] = lineage_reason
         if reason is not None:
             receipt["reason"] = reason
         if retryable is not None:
@@ -3733,36 +3743,81 @@ class APIServerAdapter(BasePlatformAdapter):
             return None
 
     async def _resolve_wake_target(self, session_id: str, runner: Optional[Any]):
-        """Resolve an exact stored session to ``(SessionSource, live adapter)``.
+        """Resolve an exact stored session to its live wake target.
 
-        Returns ``(source, adapter, None)`` on a proven route, or
-        ``(None, None, (reason, http_status, retryable))`` for any fail-closed
-        rejection. Never falls back to another session, profile or recipient.
+        Returns ``(source, adapter, resolved_session_id, lineage_reason, None)``
+        on a proven route, or ``(None, None, None, None, (reason, status,
+        retryable))`` for any fail-closed rejection.
+
+        When the requested session ended via compression, ``resolved_session_id``
+        is the LIVE tip of its durable parent/child continuation chain (walked
+        via ``SessionDB.get_compression_tip``), NOT the ended parent, and
+        ``lineage_reason="compression_continuation"``. Route-current lookup is
+        never used as lineage. The tip is validated to carry the same push route
+        and authorised profile as the requested chain; an unrelated same-route
+        sibling is rejected. Never falls back to another session, profile or
+        recipient.
         """
         session, err = await self._get_existing_session_or_404(session_id)
         if err is not None:
             if getattr(err, "status", 404) == 503:
-                return None, None, ("session_db_unavailable", 503, True)
-            return None, None, ("session_not_found", 404, False)
-        if session.get("ended_at"):
-            return None, None, ("session_ended", 409, False)
-        origin_json = session.get("origin_json")
+                return None, None, None, None, ("session_db_unavailable", 503, True)
+            return None, None, None, None, ("session_not_found", 404, False)
+
+        requested_row = session
+        resolved_id = session_id
+        lineage_reason: Optional[str] = None
+        origin_row = session
+
+        ended_at = session.get("ended_at")
+        if ended_at:
+            if (session.get("end_reason") or "") != "compression":
+                # Non-compression end (user reset, branch, orphan, ...) is not resumable.
+                return None, None, None, None, ("session_ended", 409, False)
+            # Compression-ended: resolve the durable continuation tip via the
+            # canonical SessionDB chain walker. Never use route-current lookup.
+            db = await self._ensure_session_db_async()
+            tip: Optional[str] = None
+            if db is not None:
+                try:
+                    tip = await asyncio.to_thread(db.get_compression_tip, session_id)
+                except Exception:
+                    logger.warning("wake: get_compression_tip failed for %s", session_id, exc_info=True)
+                    tip = None
+            if not tip or tip == session_id:
+                # Ended with no live continuation -> fail closed.
+                return None, None, None, None, ("session_ended", 409, False)
+            tip_row = await asyncio.to_thread(db.get_session, tip) if db is not None else None
+            if not tip_row or tip_row.get("ended_at"):
+                # Tip itself is not live (ambiguous / unresolved multi-hop) -> fail closed.
+                return None, None, None, None, ("session_ended", 409, False)
+            # Validate the tip carries the same push route as the requested
+            # chain; reject an unrelated same-route sibling.
+            req_key = (requested_row.get("session_key") or "").strip()
+            tip_key = (tip_row.get("session_key") or "").strip()
+            if req_key and tip_key and req_key != tip_key:
+                return None, None, None, None, ("session_unbound", 409, False)
+            resolved_id = tip
+            lineage_reason = "compression_continuation"
+            origin_row = requested_row if requested_row.get("origin_json") else tip_row
+
+        origin_json = origin_row.get("origin_json")
         if not origin_json:
-            return None, None, ("session_unbound", 409, False)
+            return None, None, None, None, ("session_unbound", 409, False)
         try:
             from gateway.session import SessionSource
             source = SessionSource.from_dict(json.loads(origin_json))
         except Exception:
             logger.warning("Wake target %s has unparseable origin_json", session_id)
-            return None, None, ("session_unbound", 409, False)
+            return None, None, None, None, ("session_unbound", 409, False)
         if source.platform in self._wake_non_push_platforms():
-            return None, None, ("api_only_session", 409, False)
+            return None, None, None, None, ("api_only_session", 409, False)
         if runner is None:
-            return None, None, ("runner_unavailable", 503, True)
+            return None, None, None, None, ("runner_unavailable", 503, True)
         adapters = getattr(runner, "adapters", {}) or {}
         adapter = adapters.get(source.platform)
         if adapter is None or not hasattr(adapter, "send"):
-            return None, None, ("adapter_unavailable", 409, False)
+            return None, None, None, None, ("adapter_unavailable", 409, False)
         # Wrong-profile guard using the canonical gateway active-profile API.
         # Both directions: a session bound to a profile the serving gateway does
         # not represent is rejected (default-gateway vs non-default session and
@@ -3773,11 +3828,11 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception:
             gw_profile = "default"
         sess_profile = (
-            getattr(source, "profile", None) or session.get("profile_name") or "default"
+            getattr(source, "profile", None) or origin_row.get("profile_name") or "default"
         ).strip() or "default"
         if gw_profile != sess_profile:
-            return None, None, ("wrong_profile", 409, False)
-        return source, adapter, None
+            return None, None, None, None, ("wrong_profile", 409, False)
+        return source, adapter, resolved_id, lineage_reason, None
 
     @_admit_api_agent_request
     async def _handle_session_wake(self, request: "web.Request") -> "web.Response":
@@ -3839,11 +3894,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 receipt["outcome"] = "duplicate"
                 return web.json_response(receipt, status=200)
 
-            source, adapter, reject = await self._resolve_wake_target(session_id, runner)
+            source, adapter, resolved_id, lineage_reason, reject = await self._resolve_wake_target(session_id, runner)
             if reject is not None:
                 reason, status, retryable = reject
                 return web.json_response(self._wake_receipt(
-                    session_id, event_id, "rejected", reason=reason, retryable=retryable, delivered=False), status=status)
+                    session_id, event_id, "rejected", reason=reason, retryable=retryable,
+                    delivered=False, resolved_session_id=resolved_id,
+                    lineage_reason=lineage_reason), status=status)
 
             # Canonical gateway busy gate: if a normal turn (or a prior wake) is
             # active for this route, fail retryable WITHOUT calling _handle_message
@@ -3855,18 +3912,18 @@ class APIServerAdapter(BasePlatformAdapter):
                 logger.debug("wake: could not derive session_key for busy check", exc_info=True)
             if session_key and runner._is_session_running(session_key):
                 return web.json_response(self._wake_receipt(
-                    session_id, event_id, "rejected", reason="session_busy", retryable=True, delivered=False), status=409)
+                    session_id, event_id, "rejected", reason="session_busy", retryable=True, delivered=False,
+                    resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=409)
 
             from gateway.platforms.base import MessageEvent
             # internal=True mirrors the handoff watcher: a synthetic turn that
             # bypasses inbound user authorization because the caller already
             # proved API bearer auth and we resolved the exact route.
-            # gateway_session_id PINS the exact requested transcript so a
-            # different currently-active session on the same route is never used
-            # (run.py resolves it via _resolve_async_delegation_session and drops
-            # the turn if it cannot — fail-closed).
+            # gateway_session_id PINS the resolved live transcript (the
+            # compression tip when the requested parent ended via compression, so
+            # the user's current route is never hijacked to the ended parent).
             event = MessageEvent(text=wake_text, source=source, internal=True)
-            event.metadata["gateway_session_id"] = session_id
+            event.metadata["gateway_session_id"] = resolved_id
             response_text = await runner._handle_message(event)
             response_text = response_text.strip() if isinstance(response_text, str) else ""
 
@@ -3875,7 +3932,8 @@ class APIServerAdapter(BasePlatformAdapter):
             # retry may actually run.
             if not response_text:
                 return web.json_response(self._wake_receipt(
-                    session_id, event_id, "rejected", reason="no_reply", retryable=False, delivered=False), status=200)
+                    session_id, event_id, "rejected", reason="no_reply", retryable=False, delivered=False,
+                    resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=200)
 
             send_metadata = {"thread_id": source.thread_id} if source.thread_id else None
             try:
@@ -3887,17 +3945,20 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.warning("wake adapter.send raised for session %s: %s", session_id, exc)
                 return web.json_response(self._wake_receipt(
-                    session_id, event_id, "rejected", reason="send_failed", retryable=True, delivered=False), status=502)
+                    session_id, event_id, "rejected", reason="send_failed", retryable=True, delivered=False,
+                    resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=502)
             delivered = bool(getattr(result, "success", True))
             if not delivered:
                 return web.json_response(self._wake_receipt(
                     session_id, event_id, "rejected", reason="send_failed",
-                    retryable=bool(getattr(result, "retryable", False)), delivered=False), status=502)
+                    retryable=bool(getattr(result, "retryable", False)), delivered=False,
+                    resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=502)
 
             platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
             receipt = self._wake_receipt(
                 session_id, event_id, "delivered", delivered=True,
-                platform=platform_name, reply_length=len(response_text))
+                platform=platform_name, reply_length=len(response_text),
+                resolved_session_id=resolved_id, lineage_reason=lineage_reason)
             # Only a successful push is stored as an idempotency result.
             self._wake_results[idem_key] = {"ts": time.time(), "receipt": receipt}
             return web.json_response(receipt, status=200)

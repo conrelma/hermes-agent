@@ -494,3 +494,192 @@ async def test_wake_rejects_missing_event_id_and_text(adapter, session_db):
     async with TestClient(TestServer(app)) as cli:
         assert (await cli.post(f"/api/sessions/{sid}/wake", json={"wake_text": "hi"}, headers=AUTH)).status == 400
         assert (await cli.post(f"/api/sessions/{sid}/wake", json={"event_id": "e"}, headers=AUTH)).status == 400
+
+
+# ---------------------------------------------------------------------------
+# Compression continuity (controller round-2 finding)
+# ---------------------------------------------------------------------------
+def _seed_compression_child(db: SessionDB, parent_id: str, child_id: str,
+                            source: SessionSource, session_key: str = SESSION_KEY) -> str:
+    """End ``parent_id`` via compression and publish a durable child in its chain
+    (parent_session_id link, same push route). Returns the child id."""
+    db.end_session(parent_id, "compression")
+    db.create_session(child_id, "telegram", parent_session_id=parent_id)
+    db.record_gateway_session_peer(
+        child_id,
+        source="telegram",
+        session_key=session_key,
+        chat_id=source.chat_id,
+        chat_type=source.chat_type,
+        thread_id=source.thread_id,
+        origin_json=json.dumps(source.to_dict()),
+    )
+    return child_id
+
+
+def _capturing_runner(captured: dict, *, handle_message_return="child reply", busy=False):
+    runner, fake_adapter = _fake_runner(handle_message_return=handle_message_return, busy=busy)
+
+    async def _cap(event):
+        captured["event"] = event
+        return handle_message_return
+
+    runner._handle_message = AsyncMock(side_effect=_cap)
+    return runner, fake_adapter
+
+
+@pytest.mark.asyncio
+async def test_wake_compression_parent_resolves_to_live_child(adapter, session_db):
+    """parent (compression-ended) -> live child: resolved=child, receipt names
+    both IDs + lineage reason, the TIP (child) is pinned, send happens once."""
+    source = _telegram_source()
+    _stamp_session(session_db, "parent", source)
+    _seed_compression_child(session_db, "parent", "child", source)
+
+    captured: dict = {}
+    runner, fake_adapter = _capturing_runner(captured)
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "e-c1", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+
+    assert resp.status == 200
+    assert payload["outcome"] == "delivered"
+    assert payload["requested_session_id"] == "parent"
+    assert payload["resolved_session_id"] == "child"
+    assert payload["lineage_reason"] == "compression_continuation"
+    # The live child is pinned, not the ended parent.
+    assert captured["event"].metadata["gateway_session_id"] == "child"
+    fake_adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wake_compression_multi_hop_resolves_to_tip(adapter, session_db):
+    """parent -> mid (compression) -> tip (live): resolved is the multi-hop tip."""
+    source = _telegram_source()
+    _stamp_session(session_db, "parent", source)
+    _seed_compression_child(session_db, "parent", "mid", source)
+    _seed_compression_child(session_db, "mid", "tip", source)
+
+    captured: dict = {}
+    runner, _ = _capturing_runner(captured)
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "e-mh", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+    assert resp.status == 200
+    assert payload["resolved_session_id"] == "tip"
+    assert payload["lineage_reason"] == "compression_continuation"
+    assert captured["event"].metadata["gateway_session_id"] == "tip"
+
+
+@pytest.mark.asyncio
+async def test_wake_rejects_unrelated_same_route_sibling(adapter, session_db):
+    """parent is compression-ended with NO continuation; an unrelated live session
+    shares the same route. The endpoint must NOT fall back to route-current lookup
+    and wake the sibling."""
+    source = _telegram_source()
+    _stamp_session(session_db, "parent", source)
+    db = session_db
+    db.end_session("parent", "compression")
+    _stamp_session(session_db, "sibling", source)  # independent live session, same route
+
+    runner, fake_adapter = _fake_runner()
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "e-sib", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+    assert resp.status == 409
+    assert payload["outcome"] == "rejected"
+    assert payload["reason"] == "session_ended"
+    runner._handle_message.assert_not_awaited()
+    fake_adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wake_compression_missing_or_ambiguous_child_rejected(adapter, session_db):
+    """Missing continuation (ended, no child) and ambiguous tip (chain tip itself
+    not live) are both fail-closed."""
+    source = _telegram_source()
+    runner, fake_adapter = _fake_runner()
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+
+    # Missing: parent ended, no child.
+    _stamp_session(session_db, "parent-missing", source)
+    session_db.end_session("parent-missing", "compression")
+    # Ambiguous: parent -> mid where mid is also compression-ended with no live child.
+    _stamp_session(session_db, "parent-amb", source)
+    _seed_compression_child(session_db, "parent-amb", "mid-amb", source)
+    session_db.end_session("mid-amb", "compression")
+
+    async with TestClient(TestServer(app)) as cli:
+        r1 = await cli.post("/api/sessions/parent-missing/wake",
+                            json={"event_id": "e-miss", "wake_text": "hi"}, headers=AUTH)
+        p1 = await r1.json()
+        r2 = await cli.post("/api/sessions/parent-amb/wake",
+                            json={"event_id": "e-amb", "wake_text": "hi"}, headers=AUTH)
+        p2 = await r2.json()
+    assert r1.status == 409 and p1["reason"] == "session_ended"
+    assert r2.status == 409 and p2["reason"] == "session_ended"
+    runner._handle_message.assert_not_awaited()
+    fake_adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wake_rejects_compression_tip_with_foreign_route(adapter, session_db):
+    """The resolved tip must carry the same push route as the requested chain; a
+    chain child stamped onto a foreign route is rejected (not silently used)."""
+    source = _telegram_source()
+    _stamp_session(session_db, "parent", source)
+    _seed_compression_child(
+        session_db, "parent", "child",
+        source, session_key="agent:main:telegram:dm:999:other",  # foreign route
+    )
+
+    runner, fake_adapter = _fake_runner()
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "e-foreign", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+    assert resp.status == 409
+    assert payload["reason"] == "session_unbound"
+    runner._handle_message.assert_not_awaited()
+    fake_adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wake_duplicate_across_parent_sends_once_to_child(adapter, session_db):
+    """A duplicate event on the requested parent returns the prior result and
+    sends exactly once — to the resolved child, not the ended parent."""
+    source = _telegram_source()
+    _stamp_session(session_db, "parent", source)
+    _seed_compression_child(session_db, "parent", "child", source)
+
+    captured: dict = {}
+    runner, fake_adapter = _capturing_runner(captured)
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        first = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "dup", "wake_text": "hi"}, headers=AUTH)
+        first_p = await first.json()
+        second = await cli.post(
+            "/api/sessions/parent/wake", json={"event_id": "dup", "wake_text": "hi"}, headers=AUTH)
+        second_p = await second.json()
+    assert first_p["outcome"] == "delivered"
+    assert first_p["resolved_session_id"] == "child"
+    assert second_p["outcome"] == "duplicate"
+    assert second_p["resolved_session_id"] == "child"  # still the resolved child
+    assert second_p["lineage_reason"] == "compression_continuation"
+    # Ran / sent exactly once.
+    runner._handle_message.assert_awaited_once()
+    fake_adapter.send.assert_awaited_once()
