@@ -3701,10 +3701,16 @@ class APIServerAdapter(BasePlatformAdapter):
                       delivered: bool = False, platform: Optional[str] = None,
                       reply_length: int = 0,
                       resolved_session_id: Optional[str] = None,
-                      lineage_reason: Optional[str] = None) -> Dict[str, Any]:
+                      lineage_reason: Optional[str] = None,
+                      message_id: Optional[str] = None) -> Dict[str, Any]:
         """Structured wake receipt. Names both the requested and the resolved
         session id (they differ only when a compression-ended parent was resolved
-        to its live continuation tip) plus a non-secret lineage reason. Never
+        to its live continuation tip) plus a non-secret lineage reason. Emits the
+        ELM-719 shared-contract identity names (``requested_session`` /
+        ``resolved_session``, consumed by ``delivery.map_endpoint_receipt``)
+        alongside the back-compat ``*_id`` fields. A proven delivery also carries
+        the REAL outbound send evidence (``message_id`` / ``adapter_send`` from
+        ``SendResult.message_id`` — never a route/destination string). Never
         leaks chat_id / thread_id / session_key, platform tokens or routing
         indexes."""
         resolved = resolved_session_id if resolved_session_id is not None else session_id
@@ -3713,10 +3719,17 @@ class APIServerAdapter(BasePlatformAdapter):
             "session_id": session_id,  # == requested_session_id (back-compat)
             "requested_session_id": session_id,
             "resolved_session_id": resolved,
+            # ELM-719 shared-contract identity names (map_endpoint_receipt).
+            "requested_session": session_id,
+            "resolved_session": resolved,
             "event_id": event_id,
             "outcome": outcome,
             "delivered": delivered,
         }
+        if message_id:
+            # Real platform send evidence (ELM-719 delivered-receipt clear gate).
+            receipt["message_id"] = message_id
+            receipt["adapter_send"] = message_id
         if lineage_reason:
             receipt["lineage_reason"] = lineage_reason
         if reason is not None:
@@ -3954,11 +3967,25 @@ class APIServerAdapter(BasePlatformAdapter):
                     retryable=bool(getattr(result, "retryable", False)), delivered=False,
                     resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=502)
 
+            # Cross-contract (ELM-719): a delivered receipt must carry REAL
+            # outbound send evidence. SendResult.success without a platform
+            # message id is not proof of send — fail closed + retryable, never
+            # substitute a route/destination string, and do not consume the
+            # event as delivered (a retry may re-run once evidence exists).
+            send_message_id = str(getattr(result, "message_id", None) or "").strip()
+            if not send_message_id:
+                logger.warning("wake adapter.send succeeded without message_id for session %s", session_id)
+                return web.json_response(self._wake_receipt(
+                    session_id, event_id, "rejected", reason="send_unproven",
+                    retryable=True, delivered=False,
+                    resolved_session_id=resolved_id, lineage_reason=lineage_reason), status=502)
+
             platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
             receipt = self._wake_receipt(
                 session_id, event_id, "delivered", delivered=True,
                 platform=platform_name, reply_length=len(response_text),
-                resolved_session_id=resolved_id, lineage_reason=lineage_reason)
+                resolved_session_id=resolved_id, lineage_reason=lineage_reason,
+                message_id=send_message_id)
             # Only a successful push is stored as an idempotency result.
             self._wake_results[idem_key] = {"ts": time.time(), "receipt": receipt}
             return web.json_response(receipt, status=200)

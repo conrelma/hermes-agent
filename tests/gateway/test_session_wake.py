@@ -13,6 +13,11 @@ F3 — an empty/None reply is NOT reported as delivered and is not consumed as a
      idempotency result.
 F4 — wrong-profile is rejected in both directions using the canonical
      ``runner._active_profile_name``.
+Cross-contract (ELM-719, controller review of ce54afe0) — a delivered receipt
+emits the shared-contract identity names (``requested_session`` /
+``resolved_session``) plus REAL outbound send evidence
+(``SendResult.message_id``); success without message evidence is
+``send_unproven`` (fail-closed, retryable), never a route string.
 Plus: auth, fail-closed routing, duplicate-runs-once, wake-vs-wake concurrency,
 capability advertisement, input validation.
 """
@@ -104,7 +109,7 @@ def _fake_runner(*, handle_message_return="reply to the wake", busy=False,
     and the ``adapters`` registry.
     """
     fake_adapter = SimpleNamespace()
-    fake_adapter.send = AsyncMock(return_value=SendResult(success=True))
+    fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="tg-9931"))
     runner = SimpleNamespace(
         adapters=adapters if adapters is not None else {Platform.TELEGRAM: fake_adapter},
         _handle_message=AsyncMock(return_value=handle_message_return),
@@ -443,7 +448,7 @@ async def test_wake_concurrent_same_session_one_delivered_one_busy(adapter, sess
         await release.wait()
         return "reply"
 
-    fake_adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True)))
+    fake_adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="tg-9931")))
     runner = SimpleNamespace(
         adapters={Platform.TELEGRAM: fake_adapter},
         _handle_message=slow_handle,
@@ -683,3 +688,207 @@ async def test_wake_duplicate_across_parent_sends_once_to_child(adapter, session
     # Ran / sent exactly once.
     runner._handle_message.assert_awaited_once()
     fake_adapter.send.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# ELM-719 cross-contract (controller cross-contract finding on ce54afe0):
+# the delivered receipt must be consumable by delivery.map_endpoint_receipt —
+# shared identity names plus real send evidence, unproven sends fail closed.
+# ---------------------------------------------------------------------------
+ELM719_MAPPER_SOURCE = ("PKA 54bdbb426f7e46507d2c0b1e347747d433bbb59f "
+                        "scripts/feedback_bus/delivery.py")
+ELM719_ENDPOINT_OUTCOME_STAGE = {"delivered": "delivered", "duplicate": "duplicate", "rejected": "failed"}
+
+
+def _elm719_map_endpoint_receipt(endpoint, sink):
+    """EXACT mirror of ELM-719 ``delivery.map_endpoint_receipt``
+    (54bdbb426f7e46507d2c0b1e347747d433bbb59f, scripts/feedback_bus/delivery.py),
+    with the append-only RECEIPTS_FILE replaced by the in-memory ``sink`` list.
+    Mirrored verbatim — not reimplemented — so the endpoint's literal response
+    shape is checked against the real consumer's field names and clear gate."""
+    if not isinstance(endpoint, dict):
+        return None
+    eid = endpoint.get("event_id")
+    stage = ELM719_ENDPOINT_OUTCOME_STAGE.get(endpoint.get("outcome"))
+    if not eid or stage is None:
+        return None
+    rec = {
+        "event_id": eid,
+        "stage": stage,
+        "ts": "2026-08-12T00:00:00Z",
+        "identifier": endpoint.get("identifier"),
+        "issue": endpoint.get("issue"),
+    }
+    if stage == "delivered":
+        requested = str(endpoint.get("requested_session") or "").strip()
+        resolved = str(endpoint.get("resolved_session") or "").strip()
+        send = endpoint.get("message_id") or endpoint.get("adapter_send")
+        if not (requested and resolved and send):
+            return None  # unproven delivery -> stay retryable, emit no receipt
+        rec.update(
+            {
+                "requested_session": requested,
+                "resolved_session": resolved,
+                "transcript": resolved,
+                "adapter_send": send,
+                "session_id": endpoint.get("session_id"),
+            }
+        )
+    else:
+        for k in ("requested_session", "resolved_session", "session_id"):
+            if endpoint.get(k):
+                rec[k] = endpoint[k]
+    sink.append({k: v for k, v in rec.items() if v is not None})
+    return rec
+
+
+def _elm719_receipt_is_delivered(rec):
+    """EXACT mirror of ELM-719 ``delivery.receipt_is_delivered`` (same SHA)."""
+    if not isinstance(rec, dict) or rec.get("stage") != "delivered":
+        return False
+    if not str(rec.get("resolved_session") or "").strip():
+        return False
+    return bool(rec.get("adapter_send"))
+
+
+@pytest.mark.asyncio
+async def test_wake_delivered_receipt_carries_shared_contract_fields(adapter, session_db):
+    """A delivered receipt names the ELM-719 mapper identities
+    (``requested_session`` / ``resolved_session``) AND real send evidence
+    (``message_id`` / ``adapter_send`` from ``SendResult.message_id``), retains
+    the back-compat ``*_id`` fields, and leaks no route material."""
+    sid = _stamp_session(session_db, "tg-session", _telegram_source())
+    runner, fake_adapter = _fake_runner()
+    fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="9931"))
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            f"/api/sessions/{sid}/wake",
+            json={"event_id": "e-cc", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+    assert resp.status == 200
+    assert payload["outcome"] == "delivered"
+    assert payload["delivered"] is True
+    # Shared-contract identity names the mapper consumes.
+    assert payload["requested_session"] == "tg-session"
+    assert payload["resolved_session"] == "tg-session"
+    # Back-compat names retained.
+    assert payload["requested_session_id"] == "tg-session"
+    assert payload["resolved_session_id"] == "tg-session"
+    # Real outbound send evidence (never a route/destination string).
+    assert payload["message_id"] == "9931"
+    assert payload["adapter_send"] == "9931"
+    # No route material leaks (chat_id / thread_id / session_key).
+    blob = json.dumps(payload)
+    assert "246672479" not in blob
+    assert "1294097" not in blob
+    assert SESSION_KEY not in blob
+
+
+@pytest.mark.asyncio
+async def test_wake_send_success_without_message_evidence_is_unproven(adapter, session_db):
+    """SendResult.success with NO message_id is not a provable delivery: the
+    endpoint fails closed + retryable (``send_unproven``), never substitutes a
+    route string, and does not consume the event — a retry re-runs and can then
+    deliver with evidence."""
+    sid = _stamp_session(session_db, "tg-session", _telegram_source())
+    runner, fake_adapter = _fake_runner()
+    fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id=None))
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            f"/api/sessions/{sid}/wake",
+            json={"event_id": "e-unproven", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+        assert resp.status == 502
+        assert payload["outcome"] == "rejected"
+        assert payload["reason"] == "send_unproven"
+        assert payload["retryable"] is True
+        assert payload["delivered"] is False
+        assert "message_id" not in payload
+        assert "adapter_send" not in payload
+        # Not consumed as delivered: the event is NOT in the idempotency store.
+        assert (sid, "e-unproven") not in adapter._wake_results
+        # A retry with the same event_id re-runs and delivers once evidence exists.
+        fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="9932"))
+        resp2 = await cli.post(
+            f"/api/sessions/{sid}/wake",
+            json={"event_id": "e-unproven", "wake_text": "hi"}, headers=AUTH)
+        p2 = await resp2.json()
+    assert resp2.status == 200
+    assert p2["outcome"] == "delivered"
+    assert p2["message_id"] == "9932"
+
+
+@pytest.mark.asyncio
+async def test_wake_cross_contract_elm719_mapper_replay(adapter, session_db):
+    """Replay the endpoint's LITERAL responses through the exact ELM-719 mapper
+    shape (54bdbb42). A delivered receipt persists and clears pending ONLY with
+    both identities plus real send evidence; a delivered-shaped claim missing
+    message evidence stays retryable (mapper returns None, nothing persisted);
+    send failure and empty reply remain non-delivery; duplicate stays
+    in-flight."""
+    _stamp_session(session_db, "parent", _telegram_source())
+    _seed_compression_child(session_db, "parent", "child", _telegram_source())
+    runner, fake_adapter = _fake_runner()
+    fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="9931"))
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    sink: list = []
+    async with TestClient(TestServer(app)) as cli:
+        # 1) Delivered via compression resolution (requested != resolved).
+        r = await cli.post("/api/sessions/parent/wake",
+                           json={"event_id": "cc-del", "wake_text": "hi"}, headers=AUTH)
+        delivered = await r.json()
+        # 2) Duplicate of the same event.
+        r = await cli.post("/api/sessions/parent/wake",
+                           json={"event_id": "cc-del", "wake_text": "hi"}, headers=AUTH)
+        duplicate = await r.json()
+        # 3) Empty reply -> rejected/no_reply.
+        runner._handle_message = AsyncMock(return_value="")
+        r = await cli.post("/api/sessions/parent/wake",
+                           json={"event_id": "cc-empty", "wake_text": "hi"}, headers=AUTH)
+        empty = await r.json()
+        # 4) Send failure -> rejected/send_failed.
+        runner._handle_message = AsyncMock(return_value="reply")
+        fake_adapter.send = AsyncMock(return_value=SendResult(success=False, retryable=True))
+        r = await cli.post("/api/sessions/parent/wake",
+                           json={"event_id": "cc-fail", "wake_text": "hi"}, headers=AUTH)
+        failed = await r.json()
+        # 5) Send success without message evidence -> rejected/send_unproven.
+        fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id=None))
+        r = await cli.post("/api/sessions/parent/wake",
+                           json={"event_id": "cc-unproven", "wake_text": "hi"}, headers=AUTH)
+        unproven = await r.json()
+
+    # Delivered: mapper persists a receipt that CLEARS pending, naming the
+    # requested parent, the resolved child, and real send evidence.
+    rec = _elm719_map_endpoint_receipt(delivered, sink)
+    assert rec is not None
+    assert rec["requested_session"] == "parent"
+    assert rec["resolved_session"] == "child"
+    assert rec["adapter_send"] == "9931"
+    assert _elm719_receipt_is_delivered(rec) is True
+
+    # A delivered-shaped claim WITHOUT message evidence maps to None: the event
+    # stays retryable and NO receipt is persisted.
+    tampered = {k: v for k, v in delivered.items() if k not in ("message_id", "adapter_send")}
+    before = len(sink)
+    assert _elm719_map_endpoint_receipt(tampered, sink) is None
+    assert len(sink) == before
+
+    # Duplicate maps to the duplicate stage: in-flight, never a delivery.
+    dup_rec = _elm719_map_endpoint_receipt(duplicate, sink)
+    assert dup_rec is not None
+    assert dup_rec["stage"] == "duplicate"
+    assert _elm719_receipt_is_delivered(dup_rec) is False
+
+    # Send failure, empty reply and unproven send map to failed: none of them
+    # is ever a delivery.
+    for body in (failed, empty, unproven):
+        rec = _elm719_map_endpoint_receipt(body, sink)
+        assert rec is not None
+        assert rec["stage"] == "failed"
+        assert _elm719_receipt_is_delivered(rec) is False
