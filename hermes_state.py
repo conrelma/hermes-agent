@@ -7001,7 +7001,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         return f"{base} #{max_num + 1}"
 
-    def get_compression_tip(self, session_id: str) -> Optional[str]:
+    def get_compression_tip(
+        self, session_id: str, *, through_session_reset: bool = False
+    ) -> Optional[str]:
         """Walk the compression-continuation chain forward and return the tip.
 
         A compression continuation is a child of a session whose
@@ -7021,6 +7023,25 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         or still live over stale closed siblings such as ``ws_orphan_reap``.
         Returns the latest continuation tip, or the input id when no
         continuation exists.
+
+        ``through_session_reset`` (opt-in, default off) additionally crosses a
+        ``session_reset`` node that sits mid-chain. A reset ends the row but the
+        successor still records ``parent_session_id`` — the durable lineage is
+        deliberately preserved across resets (SessionManager's create kwargs,
+        "lineage survives resets (#12857)"). Callers that resume a *transcript*
+        must NOT cross that boundary (a reset is a deliberate conversation
+        break), so this stays off by default; only callers that need the LIVE
+        route tip for the same chain (session wake) opt in. The crossing is
+        proof-gated: exactly one eligible child carrying the same non-null
+        ``session_key`` as the reset node. Ambiguity or a route change stops the
+        walk, leaving the caller to fail closed.
+
+        Scope is the literal ``session_reset`` boundary only. The other
+        reset-class reasons an auto-expiry can stamp instead (``idle``,
+        ``daily``, ``suspended``, ``resume_pending_expired`` — see
+        ``promote_to_session_reset``) are deliberately NOT crossed: no observed
+        chain needs them, and widening a fail-closed gate without evidence is
+        how a wake ends up in the wrong transcript.
         """
         current = session_id
         seen = {current} if current else set()
@@ -7052,6 +7073,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     (current,),
                 )
                 row = cursor.fetchone()
+                if row is None and through_session_reset:
+                    # Reset hop: same durable parent/child chain, same route,
+                    # and unique — anything else stops the walk (fail closed).
+                    candidates = self._conn.execute(
+                        """
+                        SELECT child.id
+                        FROM sessions parent
+                        JOIN sessions child ON child.parent_session_id = parent.id
+                        WHERE parent.id = ?
+                          AND parent.end_reason = 'session_reset'
+                          AND parent.session_key IS NOT NULL
+                          AND child.session_key = parent.session_key
+                          AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                          AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                          AND COALESCE(child.source, '') != 'tool'
+                        LIMIT 2
+                        """,
+                        (current,),
+                    ).fetchall()
+                    if len(candidates) == 1:
+                        row = candidates[0]
             if row is None:
                 return current
             child_id = row["id"]

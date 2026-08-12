@@ -504,11 +504,10 @@ async def test_wake_rejects_missing_event_id_and_text(adapter, session_db):
 # ---------------------------------------------------------------------------
 # Compression continuity (controller round-2 finding)
 # ---------------------------------------------------------------------------
-def _seed_compression_child(db: SessionDB, parent_id: str, child_id: str,
-                            source: SessionSource, session_key: str = SESSION_KEY) -> str:
-    """End ``parent_id`` via compression and publish a durable child in its chain
-    (parent_session_id link, same push route). Returns the child id."""
-    db.end_session(parent_id, "compression")
+def _seed_route_child(db: SessionDB, parent_id: str, child_id: str,
+                      source: SessionSource, session_key: str = SESSION_KEY) -> str:
+    """Publish a durable child of ``parent_id`` on the same push route
+    (parent_session_id link + routing peer). Does not end the parent."""
     db.create_session(child_id, "telegram", parent_session_id=parent_id)
     db.record_gateway_session_peer(
         child_id,
@@ -519,6 +518,26 @@ def _seed_compression_child(db: SessionDB, parent_id: str, child_id: str,
         thread_id=source.thread_id,
         origin_json=json.dumps(source.to_dict()),
     )
+    return child_id
+
+
+def _seed_compression_child(db: SessionDB, parent_id: str, child_id: str,
+                            source: SessionSource, session_key: str = SESSION_KEY) -> str:
+    """End ``parent_id`` via compression and publish a durable child in its chain
+    (parent_session_id link, same push route). Returns the child id."""
+    db.end_session(parent_id, "compression")
+    return _seed_route_child(db, parent_id, child_id, source, session_key=session_key)
+
+
+def _seed_dead_subagent_child(db: SessionDB, parent_id: str, child_id: str) -> str:
+    """A delegate/subagent child that ran under ``parent_id`` and closed. It
+    carries parent_session_id but is NOT a continuation — the walker must
+    ignore it (this is the dead side branch seen in the live incident)."""
+    db.create_session(
+        child_id, "subagent", parent_session_id=parent_id,
+        model_config={"_delegate_from": parent_id},  # serialized by the store
+    )
+    db.end_session(child_id, "agent_close")
     return child_id
 
 
@@ -580,6 +599,74 @@ async def test_wake_compression_multi_hop_resolves_to_tip(adapter, session_db):
     assert payload["resolved_session_id"] == "tip"
     assert payload["lineage_reason"] == "compression_continuation"
     assert captured["event"].metadata["gateway_session_id"] == "tip"
+
+
+@pytest.mark.asyncio
+async def test_wake_resolves_live_tip_across_dead_side_child_and_reset(adapter, session_db):
+    """Live-canary topology (session 20260811_205808_7b5fe0, depth 12 -> tip
+    20260812_105525_54247c): a long compression chain that carries a dead
+    ``agent_close`` delegate side child, and later a ``session_reset`` node
+    before the compression descendants continue to the live tip.
+
+    The reset ends a row but does NOT break the durable parent/child lineage
+    (SessionManager stamps parent_session_id on the successor — "lineage
+    survives resets"), so the unique same-route descendant IS the live
+    continuation and must resolve. Before the fix the walk stopped on the reset
+    node and the endpoint returned 409 session_ended.
+    """
+    source = _telegram_source()
+    _stamp_session(session_db, "p0", source)
+    _seed_compression_child(session_db, "p0", "p1", source)
+    # Dead delegate side child hanging off the chain — must be ignored.
+    _seed_dead_subagent_child(session_db, "p1", "p1-subagent")
+    _seed_compression_child(session_db, "p1", "p2", source)
+    # Reset node sits in the direct ancestry, then compression resumes.
+    _seed_compression_child(session_db, "p2", "reset-node", source)
+    session_db.end_session("reset-node", "session_reset")
+    _seed_route_child(session_db, "reset-node", "p3", source)
+    _seed_compression_child(session_db, "p3", "tip", source)
+
+    captured: dict = {}
+    runner, fake_adapter = _capturing_runner(captured)
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/p0/wake", json={"event_id": "e-live", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+
+    assert resp.status == 200, payload
+    assert payload["outcome"] == "delivered"
+    assert payload["requested_session_id"] == "p0"
+    assert payload["resolved_session_id"] == "tip"
+    assert payload["lineage_reason"] == "compression_continuation"
+    assert captured["event"].metadata["gateway_session_id"] == "tip"
+    fake_adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wake_rejects_ambiguous_children_of_reset_node(adapter, session_db):
+    """Crossing a reset node is proof-gated: two eligible same-route children
+    is ambiguous, so the walk stops on the ended reset node and the endpoint
+    fails closed instead of guessing a continuation."""
+    source = _telegram_source()
+    _stamp_session(session_db, "p0", source)
+    _seed_compression_child(session_db, "p0", "reset-node", source)
+    session_db.end_session("reset-node", "session_reset")
+    _seed_route_child(session_db, "reset-node", "fork-a", source)
+    _seed_route_child(session_db, "reset-node", "fork-b", source)
+
+    runner, fake_adapter = _fake_runner()
+    adapter.gateway_runner = runner
+    app = _wake_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/p0/wake", json={"event_id": "e-amb2", "wake_text": "hi"}, headers=AUTH)
+        payload = await resp.json()
+    assert resp.status == 409
+    assert payload["reason"] == "session_ended"
+    runner._handle_message.assert_not_awaited()
+    fake_adapter.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

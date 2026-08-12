@@ -1985,6 +1985,70 @@ class TestCompressionChainProjection:
         assert db.get_compression_tip("mid1") == "tip1"
         assert db.get_compression_tip("tip1") == "tip1"
 
+    @staticmethod
+    def _seed_reset_chain(db, *, key="agent:main:telegram:dm:1:2",
+                          reset_reason="session_reset"):
+        """root -(compression)-> reset_node -(session_reset)-> mid -(compression)-> tip.
+
+        Mirrors the live-canary shape: the reset ends a row mid-chain but the
+        successor still carries parent_session_id on the same route.
+        """
+        for sid, parent in (("root", None), ("reset_node", "root"),
+                            ("mid", "reset_node"), ("tip", "mid")):
+            db.create_session(sid, "telegram", parent_session_id=parent)
+            db._conn.execute("UPDATE sessions SET session_key=? WHERE id=?", (key, sid))
+        db.end_session("root", "compression")
+        db.end_session("reset_node", reset_reason)
+        db.end_session("mid", "compression")
+        db._conn.commit()
+
+    def test_get_compression_tip_stops_at_reset_by_default(self, db):
+        """Transcript consumers (resume, sidebar) must not cross a deliberate
+        reset boundary — the default walk stops on the reset node."""
+        self._seed_reset_chain(db)
+        assert db.get_compression_tip("root") == "reset_node"
+
+    def test_get_compression_tip_crosses_reset_when_opted_in(self, db):
+        """Live-route consumers (session wake) opt in and reach the live tip."""
+        self._seed_reset_chain(db)
+        assert db.get_compression_tip("root", through_session_reset=True) == "tip"
+
+    def test_get_compression_tip_reset_hop_requires_unique_same_route_child(self, db):
+        """The reset hop is proof-gated: a second eligible same-route child is
+        ambiguous, and a child on a different route is not this chain. Both
+        stop the walk on the reset node rather than guessing."""
+        key = "agent:main:telegram:dm:1:2"
+        self._seed_reset_chain(db, key=key)
+
+        # Foreign-route child of the reset node is ignored -> still crosses to tip.
+        db.create_session("foreign", "telegram", parent_session_id="reset_node")
+        db._conn.execute(
+            "UPDATE sessions SET session_key=? WHERE id=?", ("agent:main:telegram:dm:9:9", "foreign"))
+        # A dead delegate side child is ignored too.
+        db.create_session(
+            "delegate", "subagent", parent_session_id="reset_node",
+            model_config={"_delegate_from": "reset_node"},  # serialized by the store
+        )
+        db._conn.execute("UPDATE sessions SET session_key=? WHERE id=?", (key, "delegate"))
+        db.end_session("delegate", "agent_close")
+        db._conn.commit()
+        assert db.get_compression_tip("root", through_session_reset=True) == "tip"
+
+        # A second eligible same-route child makes the hop ambiguous.
+        db.create_session("fork", "telegram", parent_session_id="reset_node")
+        db._conn.execute("UPDATE sessions SET session_key=? WHERE id=?", (key, "fork"))
+        db._conn.commit()
+        assert db.get_compression_tip("root", through_session_reset=True) == "reset_node"
+
+    def test_get_compression_tip_reset_hop_scope_is_session_reset_only(self, db):
+        """An auto-expiry stamps its own reason (idle/daily/suspended/
+        resume_pending_expired) instead of 'session_reset'. Those sit outside
+        the crossing scope on purpose, so even the opted-in walk stops —
+        widening this fail-closed gate must be a conscious act, not a silent
+        side effect of a reason rename."""
+        self._seed_reset_chain(db, reset_reason="idle")
+        assert db.get_compression_tip("root", through_session_reset=True) == "reset_node"
+
 
 
     def test_list_surfaces_tip_for_compressed_root(self, db):

@@ -3793,7 +3793,14 @@ class APIServerAdapter(BasePlatformAdapter):
             tip: Optional[str] = None
             if db is not None:
                 try:
-                    tip = await asyncio.to_thread(db.get_compression_tip, session_id)
+                    # through_session_reset: a mid-chain /reset ends a row
+                    # without breaking the durable parent/child lineage, so the
+                    # live tip can sit past it. The walker only crosses on a
+                    # unique same-route child; ambiguity stops it and we fail
+                    # closed below.
+                    tip = await asyncio.to_thread(
+                        db.get_compression_tip, session_id, through_session_reset=True
+                    )
                 except Exception:
                     logger.warning("wake: get_compression_tip failed for %s", session_id, exc_info=True)
                     tip = None
